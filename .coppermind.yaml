@@ -1,0 +1,7 @@
+scope: bonjoski/shadesmar
+paths:
+  pkg/graph: bonjoski/shadesmar/graph
+  pkg/extract: bonjoski/shadesmar/extract
+  pkg/diff: bonjoski/shadesmar/diff
+  pkg/ui: bonjoski/shadesmar/ui
+  pkg/explain: bonjoski/shadesmar/explain
