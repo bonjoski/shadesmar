@@ -1,0 +1,1379 @@
+package golang
+
+import (
+	"context"
+	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/scanner"
+	"go/token"
+	"go/types"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+
+	"golang.org/x/tools/go/packages"
+
+	"github.com/bonjoski/shadesmar/pkg/extract"
+	"github.com/bonjoski/shadesmar/pkg/graph"
+)
+
+const maxCallDepth = 16
+
+// Extractor extracts Go 4-layer architecture and security graphs using go/ast and go/packages.
+type Extractor struct{}
+
+// New returns a Go LayerExtractor.
+func New() *Extractor {
+	return &Extractor{}
+}
+
+// Name returns the canonical extractor name.
+func (e *Extractor) Name() string { return "golang" }
+
+// Languages returns supported languages.
+func (e *Extractor) Languages() []string { return []string{"go"} }
+
+// Detect reports whether the confined repository root contains Go sources or go.mod.
+func (e *Extractor) Detect(ctx context.Context, root *os.Root) (bool, error) {
+	if root == nil {
+		return false, fmt.Errorf("repository root is nil")
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if info, err := root.Lstat("go.mod"); err == nil && info.Mode().IsRegular() {
+		return true, nil
+	}
+
+	var found bool
+	err := fs.WalkDir(root.FS(), ".", func(p string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return nil
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if d.IsDir() {
+			if shouldSkipDir(d.Name()) {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if strings.HasSuffix(d.Name(), ".go") {
+			info, err := root.Lstat(p)
+			if err == nil && info.Mode()&fs.ModeSymlink == 0 && info.Mode().IsRegular() {
+				found = true
+				return fs.SkipAll
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return false, err
+	}
+	return found, nil
+}
+
+// Extract analyzes Go packages and ASTs inside root without executing repository code.
+func (e *Extractor) Extract(ctx context.Context, root *os.Root, req extract.Request) (*extract.Result, error) {
+	if root == nil {
+		return nil, fmt.Errorf("repository root is nil")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	cfg, err := loadConfig(root, req.ConfigPath)
+	if err != nil {
+		return nil, err
+	}
+
+	allowedFiles, warnings, err := collectGoFiles(ctx, root, req, cfg)
+	if err != nil {
+		return nil, err
+	}
+	if len(allowedFiles) == 0 {
+		return &extract.Result{Warnings: warnings}, nil
+	}
+
+	loaded, loadWarnings, err := loadGoPackages(ctx, root, req, allowedFiles)
+	if err != nil {
+		return nil, err
+	}
+	warnings = append(warnings, loadWarnings...)
+
+	builder := newGraphBuilder(cfg, loaded, warnings)
+	builder.run(ctx)
+
+	return builder.result(), nil
+}
+
+func shouldSkipDir(name string) bool {
+	switch name {
+	case ".git", "vendor", "dist", "node_modules":
+		return true
+	default:
+		return false
+	}
+}
+
+func isIgnoredPath(rel string, ignores []string) bool {
+	for _, prefix := range ignores {
+		if rel == prefix || strings.HasPrefix(rel, prefix+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+func collectGoFiles(ctx context.Context, root *os.Root, req extract.Request, cfg Config) (map[string]bool, []string, error) {
+	allowed := make(map[string]bool)
+	var warnings []string
+
+	err := fs.WalkDir(root.FS(), ".", func(p string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			warnings = append(warnings, fmt.Sprintf("walk %s: %v", p, walkErr))
+			return nil
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		rel := filepath.ToSlash(filepath.Clean(p))
+		if rel == "." {
+			return nil
+		}
+		if d.IsDir() {
+			if shouldSkipDir(d.Name()) || isIgnoredPath(rel, cfg.Ignore) {
+				return filepath.SkipDir
+			}
+			info, err := root.Lstat(rel)
+			if err == nil && info.Mode()&fs.ModeSymlink != 0 {
+				warnings = append(warnings, fmt.Sprintf("skipped symlink directory %s", rel))
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !strings.HasSuffix(d.Name(), ".go") {
+			return nil
+		}
+		if isIgnoredPath(rel, cfg.Ignore) {
+			return nil
+		}
+		if !req.IncludeTests && strings.HasSuffix(d.Name(), "_test.go") {
+			return nil
+		}
+
+		info, err := root.Lstat(rel)
+		if err != nil {
+			warnings = append(warnings, fmt.Sprintf("stat %s: %v", rel, err))
+			return nil
+		}
+		if info.Mode()&fs.ModeSymlink != 0 {
+			warnings = append(warnings, fmt.Sprintf("skipped symlink %s", rel))
+			return nil
+		}
+		if !info.Mode().IsRegular() {
+			return nil
+		}
+		if info.Size() > req.MaxFileBytes {
+			warnings = append(warnings, fmt.Sprintf("skipped oversized file %s (%d bytes > %d)", rel, info.Size(), req.MaxFileBytes))
+			return nil
+		}
+
+		allowed[rel] = true
+		return nil
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	return allowed, warnings, nil
+}
+
+type parsedFile struct {
+	relPath string
+	pkgPath string
+	pkgName string
+	fset    *token.FileSet
+	file    *ast.File
+	types   *types.Info
+	imports map[string]string
+}
+
+func buildSafeEnv() []string {
+	env := make([]string, 0, len(os.Environ())+3)
+	for _, kv := range os.Environ() {
+		if strings.HasPrefix(kv, "GOPACKAGESDRIVER=") || strings.HasPrefix(kv, "CGO_ENABLED=") || strings.HasPrefix(kv, "GOWORK=") {
+			continue
+		}
+		env = append(env, kv)
+	}
+	return append(env, "GOPACKAGESDRIVER=off", "CGO_ENABLED=0", "GOWORK=off")
+}
+
+func isWithinRoot(filename, rootDir, evalRoot string) bool {
+	if filename == "" {
+		return false
+	}
+	for _, base := range []string{rootDir, evalRoot} {
+		rel, err := filepath.Rel(base, filename)
+		if err == nil {
+			clean := filepath.ToSlash(filepath.Clean(rel))
+			if clean != ".." && !strings.HasPrefix(clean, "../") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func loadGoPackages(ctx context.Context, root *os.Root, req extract.Request, allowedFiles map[string]bool) ([]*parsedFile, []string, error) {
+	rootDir := root.Name()
+	evalRoot, err := filepath.EvalSymlinks(rootDir)
+	if err != nil {
+		evalRoot = rootDir
+	}
+
+	cfg := &packages.Config{
+		Context: ctx,
+		Mode: packages.NeedName |
+			packages.NeedFiles |
+			packages.NeedCompiledGoFiles |
+			packages.NeedImports |
+			packages.NeedSyntax |
+			packages.NeedTypes |
+			packages.NeedTypesInfo,
+		Dir:   rootDir,
+		Tests: req.IncludeTests,
+		Env:   buildSafeEnv(),
+		ParseFile: func(fset *token.FileSet, filename string, src []byte) (*ast.File, error) {
+			if isWithinRoot(filename, rootDir, evalRoot) {
+				rel, ok := toAllowedRelPath(filename, rootDir, evalRoot, allowedFiles)
+				if !ok {
+					return nil, scanner.ErrorList{{
+						Pos: token.Position{Filename: filename, Line: 1, Column: 1},
+						Msg: fmt.Sprintf("file %q excluded by repository confinement", filename),
+					}}
+				}
+				f, err := root.Open(rel)
+				if err != nil {
+					return nil, err
+				}
+				defer f.Close()
+				bounded, err := io.ReadAll(io.LimitReader(f, req.MaxFileBytes+1))
+				if err != nil {
+					return nil, err
+				}
+				if int64(len(bounded)) > req.MaxFileBytes {
+					return nil, scanner.ErrorList{{
+						Pos: token.Position{Filename: rel, Line: 1, Column: 1},
+						Msg: fmt.Sprintf("file %q exceeds MaxFileBytes (%d)", rel, req.MaxFileBytes),
+					}}
+				}
+				return parser.ParseFile(fset, filename, bounded, parser.ParseComments)
+			}
+			// External toolchain/module cache file needed for type info.
+			if info, err := os.Lstat(filename); err == nil && info.Mode()&fs.ModeSymlink != 0 {
+				return nil, scanner.ErrorList{{
+					Pos: token.Position{Filename: filename, Line: 1, Column: 1},
+					Msg: fmt.Sprintf("external symlink %q refused", filename),
+				}}
+			}
+			return parser.ParseFile(fset, filename, src, parser.ParseComments)
+		},
+	}
+
+	pkgs, loadErr := packages.Load(cfg, "./...")
+	var warnings []string
+	if loadErr != nil {
+		warnings = append(warnings, fmt.Sprintf("go/packages fallback (%v)", loadErr))
+	}
+
+	byRel := make(map[string]*parsedFile)
+	for _, pkg := range pkgs {
+		for _, pkgErr := range pkg.Errors {
+			warnings = append(warnings, fmt.Sprintf("%s: %s", pkg.PkgPath, pkgErr.Msg))
+		}
+		for i, astFile := range pkg.Syntax {
+			if astFile == nil || pkg.Fset == nil {
+				continue
+			}
+			var absPath string
+			if i < len(pkg.CompiledGoFiles) {
+				absPath = pkg.CompiledGoFiles[i]
+			} else {
+				absPath = pkg.Fset.Position(astFile.Pos()).Filename
+			}
+			rel, ok := toAllowedRelPath(absPath, rootDir, evalRoot, allowedFiles)
+			if !ok {
+				continue
+			}
+			if _, exists := byRel[rel]; exists {
+				continue
+			}
+			pkgName := pkg.Name
+			if pkgName == "" && astFile.Name != nil {
+				pkgName = astFile.Name.Name
+			}
+			byRel[rel] = &parsedFile{
+				relPath: rel,
+				pkgPath: pkg.PkgPath,
+				pkgName: pkgName,
+				fset:    pkg.Fset,
+				file:    astFile,
+				types:   pkg.TypesInfo,
+				imports: collectImports(astFile),
+			}
+		}
+	}
+
+	// Parse any remaining allowed files via os.Root fallback (e.g., repos without go.mod).
+	sortedAllowed := make([]string, 0, len(allowedFiles))
+	for rel := range allowedFiles {
+		sortedAllowed = append(sortedAllowed, rel)
+	}
+	slices.Sort(sortedAllowed)
+
+	for _, rel := range sortedAllowed {
+		if _, exists := byRel[rel]; exists {
+			continue
+		}
+		pf, err := parseFileFromRoot(root, rel, req.MaxFileBytes)
+		if err != nil {
+			warnings = append(warnings, fmt.Sprintf("parse %s: %v", rel, err))
+			continue
+		}
+		byRel[rel] = pf
+	}
+
+	out := make([]*parsedFile, 0, len(byRel))
+	for _, rel := range sortedAllowed {
+		if pf, ok := byRel[rel]; ok {
+			out = append(out, pf)
+		}
+	}
+	return out, warnings, nil
+}
+
+func toAllowedRelPath(absPath, rootDir, evalRoot string, allowed map[string]bool) (string, bool) {
+	if absPath == "" {
+		return "", false
+	}
+	for _, base := range []string{rootDir, evalRoot} {
+		rel, err := filepath.Rel(base, absPath)
+		if err == nil {
+			clean := filepath.ToSlash(filepath.Clean(rel))
+			if !strings.HasPrefix(clean, "..") && allowed[clean] {
+				return clean, true
+			}
+		}
+	}
+	return "", false
+}
+
+func parseFileFromRoot(root *os.Root, rel string, maxBytes int64) (*parsedFile, error) {
+	f, err := root.Open(rel)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+
+	raw, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(raw)) > maxBytes {
+		return nil, fmt.Errorf("exceeds MaxFileBytes (%d)", maxBytes)
+	}
+
+	fset := token.NewFileSet()
+	astFile, err := parser.ParseFile(fset, rel, raw, parser.ParseComments)
+	if err != nil {
+		return nil, err
+	}
+	pkgName := ""
+	if astFile.Name != nil {
+		pkgName = astFile.Name.Name
+	}
+	return &parsedFile{
+		relPath: rel,
+		pkgPath: pkgName,
+		pkgName: pkgName,
+		fset:    fset,
+		file:    astFile,
+		imports: collectImports(astFile),
+	}, nil
+}
+
+func collectImports(f *ast.File) map[string]string {
+	out := make(map[string]string)
+	for _, imp := range f.Imports {
+		if imp.Path == nil {
+			continue
+		}
+		importPath, err := strconv.Unquote(imp.Path.Value)
+		if err != nil {
+			continue
+		}
+		var alias string
+		if imp.Name != nil {
+			alias = imp.Name.Name
+		} else {
+			parts := strings.Split(importPath, "/")
+			alias = parts[len(parts)-1]
+		}
+		if alias != "" && alias != "_" && alias != "." {
+			out[alias] = importPath
+		}
+	}
+	return out
+}
+
+type funcDef struct {
+	key       string
+	shortKey  string
+	recvType  string
+	name      string
+	pf        *parsedFile
+	decl      *ast.FuncDecl
+	startLine int
+	endLine   int
+}
+
+type graphBuilder struct {
+	cfg      Config
+	files    []*parsedFile
+	warnings []string
+
+	funcsByKey   map[string]*funcDef
+	funcsByShort map[string][]*funcDef
+
+	nodesMap map[string]graph.Node
+	edgesMap map[string]graph.Edge
+}
+
+func newGraphBuilder(cfg Config, files []*parsedFile, warnings []string) *graphBuilder {
+	gb := &graphBuilder{
+		cfg:          cfg,
+		files:        files,
+		warnings:     warnings,
+		funcsByKey:   make(map[string]*funcDef),
+		funcsByShort: make(map[string][]*funcDef),
+		nodesMap:     make(map[string]graph.Node),
+		edgesMap:     make(map[string]graph.Edge),
+	}
+	gb.indexFunctions()
+	return gb
+}
+
+func (gb *graphBuilder) indexFunctions() {
+	for _, pf := range gb.files {
+		for _, decl := range pf.file.Decls {
+			fd, ok := decl.(*ast.FuncDecl)
+			if !ok || fd.Name == nil {
+				continue
+			}
+			recv := receiverTypeName(fd.Recv)
+			key := makeFuncKey(pf.pkgPath, recv, fd.Name.Name)
+			short := makeFuncKey("", recv, fd.Name.Name)
+			start := pf.fset.Position(fd.Pos()).Line
+			end := pf.fset.Position(fd.End()).Line
+
+			def := &funcDef{
+				key:       key,
+				shortKey:  short,
+				recvType:  recv,
+				name:      fd.Name.Name,
+				pf:        pf,
+				decl:      fd,
+				startLine: start,
+				endLine:   end,
+			}
+			gb.funcsByKey[key] = def
+			gb.funcsByShort[short] = append(gb.funcsByShort[short], def)
+			if recv == "" {
+				gb.funcsByShort[fd.Name.Name] = append(gb.funcsByShort[fd.Name.Name], def)
+			}
+		}
+	}
+}
+
+func receiverTypeName(recv *ast.FieldList) string {
+	if recv == nil || len(recv.List) == 0 {
+		return ""
+	}
+	return exprTypeName(recv.List[0].Type)
+}
+
+func exprTypeName(expr ast.Expr) string {
+	switch t := expr.(type) {
+	case *ast.StarExpr:
+		return exprTypeName(t.X)
+	case *ast.Ident:
+		return t.Name
+	case *ast.SelectorExpr:
+		return exprTypeName(t.X) + "." + t.Sel.Name
+	case *ast.IndexExpr:
+		return exprTypeName(t.X)
+	case *ast.IndexListExpr:
+		return exprTypeName(t.X)
+	default:
+		return ""
+	}
+}
+
+func makeFuncKey(pkgPath, recv, name string) string {
+	var b strings.Builder
+	if pkgPath != "" {
+		b.WriteString(pkgPath)
+		b.WriteByte('.')
+	}
+	if recv != "" {
+		b.WriteByte('(')
+		b.WriteString(recv)
+		b.WriteString(").")
+	}
+	b.WriteString(name)
+	return b.String()
+}
+
+func (gb *graphBuilder) addNode(n graph.Node) {
+	if n.ID == "" {
+		return
+	}
+	if existing, ok := gb.nodesMap[n.ID]; ok {
+		existing.Controls = append(existing.Controls, n.Controls...)
+		existing.ReverseReachableFrom = append(existing.ReverseReachableFrom, n.ReverseReachableFrom...)
+		if len(n.Metadata) > 0 {
+			if existing.Metadata == nil {
+				existing.Metadata = make(map[string]string, len(n.Metadata))
+			}
+			for k, v := range n.Metadata {
+				existing.Metadata[k] = v
+			}
+		}
+		gb.nodesMap[n.ID] = existing
+		return
+	}
+	gb.nodesMap[n.ID] = n
+}
+
+func (gb *graphBuilder) addEdge(e graph.Edge) {
+	if e.From == "" || e.To == "" || e.From == e.To {
+		return
+	}
+	key := fmt.Sprintf("%s|%s|%s", e.From, e.To, e.Kind)
+	if existing, ok := gb.edgesMap[key]; ok {
+		existing.Controls = append(existing.Controls, e.Controls...)
+		if e.UnguardedRisk {
+			existing.UnguardedRisk = true
+		}
+		gb.edgesMap[key] = existing
+		return
+	}
+	gb.edgesMap[key] = e
+}
+
+func (gb *graphBuilder) run(ctx context.Context) {
+	for _, pf := range gb.files {
+		if ctx.Err() != nil {
+			return
+		}
+		for _, decl := range pf.file.Decls {
+			fd, ok := decl.(*ast.FuncDecl)
+			if !ok || fd.Body == nil {
+				continue
+			}
+			gb.scanEntrypointsInBlock(pf, fd, fd.Body, "", nil)
+		}
+	}
+}
+
+type middlewareRef struct {
+	id       string
+	name     string
+	file     string
+	line     int
+	controls []string
+}
+
+func cloneMWMap(in map[string][]middlewareRef) map[string][]middlewareRef {
+	out := make(map[string][]middlewareRef, len(in))
+	for k, v := range in {
+		out[k] = append([]middlewareRef(nil), v...)
+	}
+	return out
+}
+
+func callReceiverKey(call *ast.CallExpr) string {
+	if sel, ok := call.Fun.(*ast.SelectorExpr); ok {
+		return exprName(sel.X)
+	}
+	return ""
+}
+
+func firstFuncLitParamName(fn *ast.FuncLit) string {
+	if fn == nil || fn.Type == nil || fn.Type.Params == nil || len(fn.Type.Params.List) == 0 {
+		return ""
+	}
+	if len(fn.Type.Params.List[0].Names) > 0 {
+		return fn.Type.Params.List[0].Names[0].Name
+	}
+	return ""
+}
+
+func (gb *graphBuilder) scanEntrypointsInBlock(pf *parsedFile, owner *ast.FuncDecl, block *ast.BlockStmt, routePrefix string, inherited map[string][]middlewareRef) {
+	if block == nil {
+		return
+	}
+	mwByRecv := cloneMWMap(inherited)
+	flagSetFound := false
+
+	for _, stmt := range block.List {
+		switch s := stmt.(type) {
+		case *ast.BlockStmt:
+			gb.scanEntrypointsInBlock(pf, owner, s, routePrefix, mwByRecv)
+		case *ast.IfStmt:
+			gb.scanEntrypointsInBlock(pf, owner, s.Body, routePrefix, mwByRecv)
+			if elseBlock, ok := s.Else.(*ast.BlockStmt); ok {
+				gb.scanEntrypointsInBlock(pf, owner, elseBlock, routePrefix, mwByRecv)
+			}
+		default:
+			gb.inspectStmtForEntrypoints(pf, owner, stmt, routePrefix, mwByRecv, &flagSetFound)
+		}
+	}
+}
+
+func (gb *graphBuilder) inspectStmtForEntrypoints(pf *parsedFile, owner *ast.FuncDecl, node ast.Node, routePrefix string, mwByRecv map[string][]middlewareRef, flagSetFound *bool) {
+	ast.Inspect(node, func(n ast.Node) bool {
+		switch x := n.(type) {
+		case *ast.CompositeLit:
+			if gb.tryExtractCobraCommand(pf, x, nil) {
+				return false
+			}
+		case *ast.CallExpr:
+			pkgPath, recvType, sel := gb.resolveCallSignature(pf, x)
+			recvKey := callReceiverKey(x)
+			// 1. Router middleware registration: r.Use(mw...)
+			if sel == "Use" && len(x.Args) > 0 && recvKey != "" {
+				for _, arg := range x.Args {
+					mwName := exprName(arg)
+					if mwName == "" {
+						continue
+					}
+					line := pf.fset.Position(arg.Pos()).Line
+					controls := classifyControl(mwName, gb.cfg)
+					mwNode := graph.Node{
+						ID:        "middleware:" + mwName,
+						Layer:     graph.LayerMiddleware,
+						Kind:      "middleware",
+						Name:      mwName,
+						File:      pf.relPath,
+						StartLine: line,
+						EndLine:   line,
+						Controls:  controls,
+					}
+					gb.addNode(mwNode)
+					mwByRecv[recvKey] = append(mwByRecv[recvKey], middlewareRef{
+						id:       mwNode.ID,
+						name:     mwName,
+						file:     pf.relPath,
+						line:     line,
+						controls: controls,
+					})
+				}
+				return true
+			}
+
+			// 2. Router sub-groups: r.Route("/prefix", func(r chi.Router) { ... }) or r.Group(func(...) { ... })
+			if (sel == "Route" || sel == "Group") && len(x.Args) > 0 {
+				subPrefix := routePrefix
+				var bodyFn *ast.FuncLit
+				if sel == "Route" && len(x.Args) >= 2 {
+					if p, ok := stringLitValue(x.Args[0]); ok {
+						subPrefix = joinRoutePrefix(routePrefix, p)
+					}
+					bodyFn, _ = x.Args[1].(*ast.FuncLit)
+				} else if sel == "Group" {
+					if lit, ok := x.Args[0].(*ast.FuncLit); ok {
+						bodyFn = lit
+					} else if len(x.Args) >= 2 {
+						if p, ok := stringLitValue(x.Args[0]); ok {
+							subPrefix = joinRoutePrefix(routePrefix, p)
+						}
+						bodyFn, _ = x.Args[1].(*ast.FuncLit)
+					}
+				}
+				if bodyFn != nil {
+					subMW := cloneMWMap(mwByRecv)
+					if paramName := firstFuncLitParamName(bodyFn); paramName != "" && recvKey != "" {
+						subMW[paramName] = append([]middlewareRef(nil), mwByRecv[recvKey]...)
+					}
+					gb.scanEntrypointsInBlock(pf, owner, bodyFn.Body, subPrefix, subMW)
+					return false
+				}
+			}
+
+			// 3. HTTP route handlers (net/http, chi, gin, echo)
+			if gb.tryExtractHTTPRoute(pf, x, sel, routePrefix, mwByRecv[recvKey]) {
+				return false
+			}
+
+			// 4. gRPC Register*Server(srv, impl)
+			if gb.tryExtractGRPCServer(pf, x, sel, nil) {
+				return false
+			}
+
+			// 5. MCP tool registration (AddTool, RegisterTool, NewTool)
+			if gb.tryExtractMCPTool(pf, x, sel, nil) {
+				return false
+			}
+
+			// 6. flag CLI entrypoint (flag.NewFlagSet / flag.Parse)
+			if (pkgPath == "flag" || strings.HasSuffix(recvType, "FlagSet")) && (sel == "NewFlagSet" || sel == "Parse") && owner != nil && !*flagSetFound {
+				*flagSetFound = true
+				cmdName := owner.Name.Name
+				if sel == "NewFlagSet" && len(x.Args) > 0 {
+					if s, ok := stringLitValue(x.Args[0]); ok && s != "" {
+						cmdName = s
+					}
+				}
+				gb.emitCLIEntrypoint(pf, cmdName, pf.fset.Position(x.Pos()).Line, owner, nil, nil)
+			}
+		}
+		return true
+	})
+}
+
+func (gb *graphBuilder) tryExtractHTTPRoute(pf *parsedFile, call *ast.CallExpr, sel, routePrefix string, mws []middlewareRef) bool {
+	verb, ok := isHTTPVerbMethod(sel)
+	if !ok || len(call.Args) < 2 {
+		return false
+	}
+
+	var pattern string
+	var handlerArg ast.Expr
+	if sel == "Method" && len(call.Args) >= 3 {
+		if m, ok := stringLitValue(call.Args[0]); ok {
+			verb = strings.ToUpper(m)
+		}
+		if p, ok := stringLitValue(call.Args[1]); ok {
+			pattern = p
+		}
+		handlerArg = call.Args[2]
+	} else {
+		p, ok := stringLitValue(call.Args[0])
+		if !ok || !strings.HasPrefix(p, "/") {
+			return false
+		}
+		pattern = p
+		handlerArg = call.Args[len(call.Args)-1]
+	}
+	if pattern == "" {
+		return false
+	}
+
+	fullPath := joinRoutePrefix(routePrefix, pattern)
+	label := fullPath
+	if verb != "" && verb != "HANDLE" {
+		label = verb + " " + fullPath
+	}
+
+	line := pf.fset.Position(call.Pos()).Line
+	entryID := fmt.Sprintf("surface:http:%s:%s:%d", label, pf.relPath, line)
+	entryNode := graph.Node{
+		ID:        entryID,
+		Layer:     graph.LayerSurface,
+		Kind:      "http_route",
+		Name:      label,
+		File:      pf.relPath,
+		StartLine: line,
+		EndLine:   line,
+	}
+	gb.addNode(entryNode)
+
+	// Unwrap middleware wrappers like RequireAuth(adminHandler)
+	localMW := append([]middlewareRef(nil), mws...)
+	targetExpr := handlerArg
+	for {
+		wrapCall, isCall := targetExpr.(*ast.CallExpr)
+		if !isCall || len(wrapCall.Args) == 0 {
+			break
+		}
+		wrapName := exprName(wrapCall.Fun)
+		if wrapName == "" {
+			break
+		}
+		wLine := pf.fset.Position(wrapCall.Pos()).Line
+		controls := classifyControl(wrapName, gb.cfg)
+		mwNode := graph.Node{
+			ID:        "middleware:" + wrapName,
+			Layer:     graph.LayerMiddleware,
+			Kind:      "middleware",
+			Name:      wrapName,
+			File:      pf.relPath,
+			StartLine: wLine,
+			EndLine:   wLine,
+			Controls:  controls,
+		}
+		gb.addNode(mwNode)
+		localMW = append(localMW, middlewareRef{
+			id:       mwNode.ID,
+			name:     wrapName,
+			file:     pf.relPath,
+			line:     wLine,
+			controls: controls,
+		})
+		targetExpr = wrapCall.Args[len(wrapCall.Args)-1]
+	}
+
+	gb.linkEntrypointTarget(entryID, pf, targetExpr, localMW)
+	return true
+}
+
+func (gb *graphBuilder) tryExtractCobraCommand(pf *parsedFile, lit *ast.CompositeLit, mws []middlewareRef) bool {
+	typeName := exprTypeName(lit.Type)
+	if typeName != "cobra.Command" && typeName != "Command" {
+		return false
+	}
+	var useName string
+	var runExpr ast.Expr
+	for _, elt := range lit.Elts {
+		kv, ok := elt.(*ast.KeyValueExpr)
+		if !ok {
+			continue
+		}
+		key, ok := kv.Key.(*ast.Ident)
+		if !ok {
+			continue
+		}
+		switch key.Name {
+		case "Use":
+			if s, ok := stringLitValue(kv.Value); ok {
+				if fields := strings.Fields(s); len(fields) > 0 {
+					useName = fields[0]
+				}
+			}
+		case "Run", "RunE":
+			runExpr = kv.Value
+		}
+	}
+	if useName == "" {
+		return false
+	}
+	line := pf.fset.Position(lit.Pos()).Line
+	gb.emitCLIEntrypoint(pf, useName, line, nil, runExpr, mws)
+	return true
+}
+
+func (gb *graphBuilder) emitCLIEntrypoint(pf *parsedFile, cmdName string, line int, owner *ast.FuncDecl, runExpr ast.Expr, mws []middlewareRef) {
+	entryID := fmt.Sprintf("surface:cli:%s:%s:%d", cmdName, pf.relPath, line)
+	gb.addNode(graph.Node{
+		ID:        entryID,
+		Layer:     graph.LayerSurface,
+		Kind:      "cli_cmd",
+		Name:      cmdName,
+		File:      pf.relPath,
+		StartLine: line,
+		EndLine:   line,
+	})
+	if runExpr != nil {
+		gb.linkEntrypointTarget(entryID, pf, runExpr, mws)
+		return
+	}
+	if owner != nil {
+		def := gb.funcsByKey[makeFuncKey(pf.pkgPath, receiverTypeName(owner.Recv), owner.Name.Name)]
+		if def != nil {
+			gb.linkEntrypointToDef(entryID, def, mws)
+		}
+	}
+}
+
+func (gb *graphBuilder) tryExtractGRPCServer(pf *parsedFile, call *ast.CallExpr, sel string, mws []middlewareRef) bool {
+	if !strings.HasPrefix(sel, "Register") || !strings.HasSuffix(sel, "Server") || len(call.Args) < 2 {
+		return false
+	}
+	line := pf.fset.Position(call.Pos()).Line
+	entryID := fmt.Sprintf("surface:grpc:%s:%s:%d", sel, pf.relPath, line)
+	gb.addNode(graph.Node{
+		ID:        entryID,
+		Layer:     graph.LayerSurface,
+		Kind:      "grpc_service",
+		Name:      sel,
+		File:      pf.relPath,
+		StartLine: line,
+		EndLine:   line,
+	})
+
+	implPkg, implType := gb.inferExprType(pf, call.Args[1])
+	if implType != "" {
+		keys := make([]string, 0, len(gb.funcsByKey))
+		for k := range gb.funcsByKey {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+		for _, k := range keys {
+			def := gb.funcsByKey[k]
+			if def.recvType == implType && def.decl.Name.IsExported() && (implPkg == "" || def.pf.pkgPath == implPkg) {
+				gb.linkEntrypointToDef(entryID, def, mws)
+			}
+		}
+	}
+	return true
+}
+
+func (gb *graphBuilder) tryExtractMCPTool(pf *parsedFile, call *ast.CallExpr, sel string, mws []middlewareRef) bool {
+	if sel != "AddTool" && sel != "RegisterTool" && sel != "NewTool" {
+		return false
+	}
+	if len(call.Args) == 0 {
+		return false
+	}
+	toolName := ""
+	if s, ok := stringLitValue(call.Args[0]); ok {
+		toolName = s
+	} else {
+		toolName = exprName(call.Args[0])
+	}
+	if toolName == "" {
+		toolName = sel
+	}
+	line := pf.fset.Position(call.Pos()).Line
+	entryID := fmt.Sprintf("surface:mcp:%s:%s:%d", toolName, pf.relPath, line)
+	gb.addNode(graph.Node{
+		ID:        entryID,
+		Layer:     graph.LayerSurface,
+		Kind:      "mcp_tool",
+		Name:      toolName,
+		File:      pf.relPath,
+		StartLine: line,
+		EndLine:   line,
+	})
+	if len(call.Args) >= 2 {
+		gb.linkEntrypointTarget(entryID, pf, call.Args[len(call.Args)-1], mws)
+	}
+	return true
+}
+
+func (gb *graphBuilder) linkEntrypointTarget(entryID string, pf *parsedFile, targetExpr ast.Expr, mws []middlewareRef) {
+	if targetExpr == nil {
+		return
+	}
+	if fl, ok := targetExpr.(*ast.FuncLit); ok {
+		line := pf.fset.Position(fl.Pos()).Line
+		end := pf.fset.Position(fl.End()).Line
+		domID := fmt.Sprintf("domain:inline:%s:%d", pf.relPath, line)
+		controls := gb.collectInlineControls(pf, fl.Body)
+		gb.addNode(graph.Node{
+			ID:        domID,
+			Layer:     graph.LayerDomain,
+			Kind:      "handler",
+			Name:      fmt.Sprintf("inline@%s:%d", filepath.Base(pf.relPath), line),
+			File:      pf.relPath,
+			StartLine: line,
+			EndLine:   end,
+			Controls:  controls,
+		})
+		accControls := gb.connectChain(entryID, domID, mws, controls)
+		gb.traceBlock(pf, fl.Body, domID, accControls, map[string]bool{}, 0)
+		return
+	}
+
+	if def := gb.resolveExprToFuncDef(pf, targetExpr); def != nil {
+		gb.linkEntrypointToDef(entryID, def, mws)
+	}
+}
+
+func (gb *graphBuilder) linkEntrypointToDef(entryID string, def *funcDef, mws []middlewareRef) {
+	domID := "domain:" + def.key
+	controls := append(classifyControl(def.name, gb.cfg), gb.collectInlineControls(def.pf, def.decl.Body)...)
+	gb.addNode(graph.Node{
+		ID:        domID,
+		Layer:     graph.LayerDomain,
+		Kind:      "func",
+		Name:      def.key,
+		File:      def.pf.relPath,
+		StartLine: def.startLine,
+		EndLine:   def.endLine,
+		Controls:  controls,
+	})
+	accControls := gb.connectChain(entryID, domID, mws, controls)
+	visited := map[string]bool{traceVisitKey(def.key, len(accControls) == 0): true}
+	gb.traceBlock(def.pf, def.decl.Body, domID, accControls, visited, 0)
+}
+
+func (gb *graphBuilder) connectChain(entryID, targetID string, mws []middlewareRef, targetControls []string) []string {
+	var acc []string
+	prevID := entryID
+	for _, mw := range mws {
+		acc = append(acc, mw.controls...)
+		gb.addEdge(graph.Edge{
+			From:     prevID,
+			To:       mw.id,
+			Kind:     graph.EdgeRoutesTo,
+			Controls: mw.controls,
+		})
+		prevID = mw.id
+	}
+	acc = append(acc, targetControls...)
+	edgeKind := graph.EdgeRoutesTo
+	if len(mws) > 0 {
+		edgeKind = graph.EdgeGuards
+	}
+	gb.addEdge(graph.Edge{
+		From:     prevID,
+		To:       targetID,
+		Kind:     edgeKind,
+		Controls: acc,
+	})
+	return acc
+}
+
+func (gb *graphBuilder) collectInlineControls(pf *parsedFile, body *ast.BlockStmt) []string {
+	if body == nil {
+		return nil
+	}
+	var controls []string
+	ast.Inspect(body, func(n ast.Node) bool {
+		if x, ok := n.(*ast.CallExpr); ok {
+			pkgPath, recvType, sel := gb.resolveCallSignature(pf, x)
+			sym := sel
+			if pkgPath != "" {
+				sym = pkgPath + "." + sel
+			}
+			if recvType != "" {
+				sym = recvType + "." + sel
+			}
+			for _, badge := range classifyControl(sym, gb.cfg) {
+				if badge != "open_root" && badge != "tls_strict" {
+					controls = append(controls, badge)
+				}
+			}
+		}
+		return true
+	})
+	return controls
+}
+
+func (gb *graphBuilder) traceBlock(pf *parsedFile, body *ast.BlockStmt, callerID string, inheritedControls []string, visited map[string]bool, depth int) {
+	if body == nil || depth > maxCallDepth {
+		return
+	}
+	ast.Inspect(body, func(n ast.Node) bool {
+		switch x := n.(type) {
+		case *ast.CompositeLit:
+			if badges, insecure, isTLS := gb.inspectTLSConfigLiteral(pf, x); isTLS {
+				line := pf.fset.Position(x.Pos()).Line
+				sinkID := fmt.Sprintf("sink:tls:tls.Config:%s:%d", pf.relPath, line)
+				var meta map[string]string
+				if insecure {
+					meta = map[string]string{"insecure_skip_verify": "true"}
+				}
+				gb.addNode(graph.Node{
+					ID:        sinkID,
+					Layer:     graph.LayerSink,
+					Kind:      "sink",
+					SinkClass: graph.SinkTLS,
+					Name:      "tls.Config",
+					File:      pf.relPath,
+					StartLine: line,
+					EndLine:   line,
+					Controls:  badges,
+					Metadata:  meta,
+				})
+				allControls := append([]string(nil), inheritedControls...)
+				allControls = append(allControls, badges...)
+				unguarded := insecure || len(allControls) == 0
+				gb.addEdge(graph.Edge{
+					From:          callerID,
+					To:            sinkID,
+					Kind:          graph.EdgeReadsWrites,
+					Controls:      allControls,
+					UnguardedRisk: unguarded,
+				})
+			}
+		case *ast.CallExpr:
+			pkgPath, recvType, sel := gb.resolveCallSignature(pf, x)
+			if isNoisePackage(pkgPath) {
+				return true
+			}
+			// Check sinks first.
+			if sinkClass, sinkBadges, ok := classifySink(pkgPath, recvType, sel, gb.cfg); ok {
+				line := pf.fset.Position(x.Pos()).Line
+				sinkLabel := sel
+				if pkgPath != "" {
+					sinkLabel = pkgPath + "." + sel
+				} else if recvType != "" {
+					sinkLabel = recvType + "." + sel
+				}
+				sinkID := fmt.Sprintf("sink:%s:%s:%s:%d", sinkClass, sinkLabel, pf.relPath, line)
+				gb.addNode(graph.Node{
+					ID:        sinkID,
+					Layer:     graph.LayerSink,
+					Kind:      "sink",
+					SinkClass: sinkClass,
+					Name:      sinkLabel,
+					File:      pf.relPath,
+					StartLine: line,
+					EndLine:   line,
+					Controls:  sinkBadges,
+				})
+				allControls := append([]string(nil), inheritedControls...)
+				allControls = append(allControls, sinkBadges...)
+				gb.addEdge(graph.Edge{
+					From:          callerID,
+					To:            sinkID,
+					Kind:          graph.EdgeReadsWrites,
+					Controls:      allControls,
+					UnguardedRisk: len(allControls) == 0,
+				})
+				return true
+			}
+
+			// Follow intra-repo function/method calls to LayerDomain nodes.
+			if callee := gb.resolveCallToFuncDef(pf, x); callee != nil {
+				calleeID := "domain:" + callee.key
+				calleeControls := append(classifyControl(callee.name, gb.cfg), gb.collectInlineControls(callee.pf, callee.decl.Body)...)
+				gb.addNode(graph.Node{
+					ID:        calleeID,
+					Layer:     graph.LayerDomain,
+					Kind:      "func",
+					Name:      callee.key,
+					File:      callee.pf.relPath,
+					StartLine: callee.startLine,
+					EndLine:   callee.endLine,
+					Controls:  calleeControls,
+				})
+				merged := append([]string(nil), inheritedControls...)
+				merged = append(merged, calleeControls...)
+				gb.addEdge(graph.Edge{
+					From:     callerID,
+					To:       calleeID,
+					Kind:     graph.EdgeCalls,
+					Controls: merged,
+				})
+				visitKey := traceVisitKey(callee.key, len(merged) == 0)
+				if !visited[visitKey] {
+					visited[visitKey] = true
+					gb.traceBlock(callee.pf, callee.decl.Body, calleeID, merged, visited, depth+1)
+				}
+			}
+		}
+		return true
+	})
+}
+
+func (gb *graphBuilder) inspectTLSConfigLiteral(pf *parsedFile, lit *ast.CompositeLit) (badges []string, insecure bool, isTLS bool) {
+	typeName := exprTypeName(lit.Type)
+	if typeName != "tls.Config" {
+		return nil, false, false
+	}
+	if pkgPath, ok := pf.imports["tls"]; ok && pkgPath != "crypto/tls" {
+		return nil, false, false
+	}
+	for _, elt := range lit.Elts {
+		kv, ok := elt.(*ast.KeyValueExpr)
+		if !ok {
+			continue
+		}
+		k, ok := kv.Key.(*ast.Ident)
+		if !ok {
+			continue
+		}
+		if k.Name == "InsecureSkipVerify" {
+			if id, ok := kv.Value.(*ast.Ident); ok && id.Name == "true" {
+				insecure = true
+			}
+		}
+		if k.Name == "MinVersion" {
+			val := exprName(kv.Value)
+			if strings.Contains(val, "VersionTLS12") || strings.Contains(val, "VersionTLS13") {
+				badges = append(badges, "tls_strict")
+			}
+		}
+	}
+	if insecure {
+		return nil, true, true
+	}
+	return badges, false, true
+}
+
+func (gb *graphBuilder) resolveCallSignature(pf *parsedFile, call *ast.CallExpr) (pkgPath, recvType, sel string) {
+	switch fn := call.Fun.(type) {
+	case *ast.Ident:
+		sel = fn.Name
+		if pf.types != nil {
+			if obj := pf.types.Uses[fn]; obj != nil && obj.Pkg() != nil {
+				pkgPath = obj.Pkg().Path()
+			}
+		}
+		if pkgPath == "" {
+			pkgPath = pf.pkgPath
+		}
+	case *ast.SelectorExpr:
+		sel = fn.Sel.Name
+		if pf.types != nil {
+			if obj := pf.types.Uses[fn.Sel]; obj != nil {
+				if fnObj, ok := obj.(*types.Func); ok {
+					sig, _ := fnObj.Type().(*types.Signature)
+					if sig != nil && sig.Recv() != nil {
+						recvType = sig.Recv().Type().String()
+					}
+				}
+				if obj.Pkg() != nil {
+					pkgPath = obj.Pkg().Path()
+				}
+			}
+			if recvType == "" {
+				if tv, ok := pf.types.Types[fn.X]; ok && tv.Type != nil {
+					recvType = tv.Type.String()
+				}
+			}
+		}
+		if id, ok := fn.X.(*ast.Ident); ok {
+			if impPath, exists := pf.imports[id.Name]; exists && pkgPath == "" {
+				pkgPath = impPath
+			}
+			if recvType == "" && pkgPath == "" {
+				recvType = id.Name
+			}
+		}
+	}
+	return pkgPath, recvType, sel
+}
+
+func (gb *graphBuilder) resolveCallToFuncDef(pf *parsedFile, call *ast.CallExpr) *funcDef {
+	return gb.resolveExprToFuncDef(pf, call.Fun)
+}
+
+func (gb *graphBuilder) resolveExprToFuncDef(pf *parsedFile, expr ast.Expr) *funcDef {
+	switch x := expr.(type) {
+	case *ast.Ident:
+		if def := gb.funcsByKey[makeFuncKey(pf.pkgPath, "", x.Name)]; def != nil {
+			return def
+		}
+		if defs := gb.funcsByShort[x.Name]; len(defs) == 1 {
+			return defs[0]
+		}
+	case *ast.SelectorExpr:
+		pkgPath, recvType, sel := gb.resolveCallSignature(pf, &ast.CallExpr{Fun: x})
+		cleanRecv := stripPkgFromType(recvType)
+		if pkgPath != "" {
+			if def := gb.funcsByKey[makeFuncKey(pkgPath, cleanRecv, sel)]; def != nil {
+				return def
+			}
+		}
+		short := makeFuncKey("", cleanRecv, sel)
+		if defs := gb.funcsByShort[short]; len(defs) == 1 {
+			return defs[0]
+		}
+		if defs := gb.funcsByShort[sel]; len(defs) == 1 {
+			return defs[0]
+		}
+	}
+	return nil
+}
+
+func traceVisitKey(funcKey string, unguarded bool) string {
+	if unguarded {
+		return funcKey + "|unguarded"
+	}
+	return funcKey + "|guarded"
+}
+
+func (gb *graphBuilder) inferExprType(pf *parsedFile, expr ast.Expr) (pkgPath, typeName string) {
+	if pf.types != nil {
+		if tv, ok := pf.types.Types[expr]; ok && tv.Type != nil {
+			t := tv.Type
+			for {
+				ptr, ok := t.(*types.Pointer)
+				if !ok {
+					break
+				}
+				t = ptr.Elem()
+			}
+			if named, ok := t.(*types.Named); ok && named.Obj() != nil {
+				if named.Obj().Pkg() != nil {
+					pkgPath = named.Obj().Pkg().Path()
+				}
+				return pkgPath, named.Obj().Name()
+			}
+			return "", stripPkgFromType(tv.Type.String())
+		}
+	}
+	switch x := expr.(type) {
+	case *ast.UnaryExpr:
+		return gb.inferExprType(pf, x.X)
+	case *ast.CompositeLit:
+		return pf.pkgPath, exprTypeName(x.Type)
+	}
+	return "", ""
+}
+
+func stripPkgFromType(t string) string {
+	t = strings.TrimPrefix(t, "*")
+	if idx := strings.LastIndex(t, "."); idx >= 0 {
+		return t[idx+1:]
+	}
+	return t
+}
+
+func (gb *graphBuilder) result() *extract.Result {
+	nodes := make([]graph.Node, 0, len(gb.nodesMap))
+	for _, n := range gb.nodesMap {
+		nodes = append(nodes, n)
+	}
+	edges := make([]graph.Edge, 0, len(gb.edgesMap))
+	for _, e := range gb.edgesMap {
+		if _, ok := gb.nodesMap[e.From]; !ok {
+			continue
+		}
+		if _, ok := gb.nodesMap[e.To]; !ok {
+			continue
+		}
+		edges = append(edges, e)
+	}
+	return &extract.Result{
+		Nodes:    nodes,
+		Edges:    edges,
+		Warnings: gb.warnings,
+	}
+}
+
+func stringLitValue(expr ast.Expr) (string, bool) {
+	lit, ok := expr.(*ast.BasicLit)
+	if !ok || lit.Kind != token.STRING {
+		return "", false
+	}
+	v, err := strconv.Unquote(lit.Value)
+	if err != nil {
+		return "", false
+	}
+	return v, true
+}
+
+func exprName(expr ast.Expr) string {
+	switch x := expr.(type) {
+	case *ast.Ident:
+		return x.Name
+	case *ast.SelectorExpr:
+		left := exprName(x.X)
+		if left != "" {
+			return left + "." + x.Sel.Name
+		}
+		return x.Sel.Name
+	default:
+		return ""
+	}
+}
+
+func joinRoutePrefix(prefix, suffix string) string {
+	if prefix == "" {
+		return suffix
+	}
+	return strings.TrimRight(prefix, "/") + "/" + strings.TrimLeft(suffix, "/")
+}

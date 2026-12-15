@@ -1,0 +1,212 @@
+package golang
+
+import (
+	"slices"
+	"strings"
+
+	"github.com/bonjoski/shadesmar/pkg/graph"
+)
+
+var noisePackages = map[string]bool{
+	"bytes":           true,
+	"context":         true,
+	"encoding/json":   true,
+	"errors":          true,
+	"fmt":             true,
+	"io":              true,
+	"log":             true,
+	"log/slog":        true,
+	"maps":            true,
+	"math":            true,
+	"path":            true,
+	"path/filepath":   true,
+	"reflect":         true,
+	"slices":          true,
+	"sort":            true,
+	"strconv":         true,
+	"strings":         true,
+	"sync":            true,
+	"sync/atomic":     true,
+	"time":            true,
+	"unicode":         true,
+	"unicode/utf8":    true,
+}
+
+func isNoisePackage(pkgPath string) bool {
+	return noisePackages[pkgPath]
+}
+
+func isHTTPVerbMethod(sel string) (verb string, isRouteMethod bool) {
+	switch sel {
+	case "Get", "GET":
+		return "GET", true
+	case "Post", "POST":
+		return "POST", true
+	case "Put", "PUT":
+		return "PUT", true
+	case "Delete", "DELETE":
+		return "DELETE", true
+	case "Patch", "PATCH":
+		return "PATCH", true
+	case "Head", "HEAD":
+		return "HEAD", true
+	case "Options", "OPTIONS":
+		return "OPTIONS", true
+	case "Any", "ANY":
+		return "ANY", true
+	case "Handle", "HandleFunc", "Method":
+		return "HANDLE", true
+	default:
+		return "", false
+	}
+}
+
+func matchRulePattern(pattern, target string) bool {
+	p := strings.ToLower(strings.TrimSpace(pattern))
+	t := strings.ToLower(strings.TrimSpace(target))
+	if p == "" || t == "" {
+		return false
+	}
+	if strings.HasSuffix(p, "*") {
+		return strings.HasPrefix(t, strings.TrimSuffix(p, "*"))
+	}
+	return t == p || strings.Contains(t, p)
+}
+
+func classifyControl(symbol string, cfg Config) []string {
+	var badges []string
+	lower := strings.ToLower(symbol)
+
+	switch {
+	case strings.Contains(lower, "jwt"):
+		badges = append(badges, "auth_jwt")
+	case strings.Contains(lower, "rbac") || strings.Contains(lower, "requireadmin") || strings.Contains(lower, "requirerole"):
+		badges = append(badges, "auth_rbac")
+	case strings.Contains(lower, "requireauth") || strings.Contains(lower, "withauth") || strings.Contains(lower, "authn") || strings.Contains(lower, "authz") || strings.Contains(lower, "authmiddleware"):
+		badges = append(badges, "auth_rbac")
+	}
+
+	if strings.Contains(lower, "validate") || strings.Contains(lower, "sanitize") || strings.Contains(lower, "allowlist") {
+		badges = append(badges, "input_validation")
+	}
+	if strings.Contains(lower, "ratelimit") || strings.Contains(lower, "rate_limit") || strings.Contains(lower, "throttle") {
+		badges = append(badges, "rate_limit")
+	}
+	if strings.Contains(lower, "openroot") || strings.Contains(lower, "os.root") {
+		badges = append(badges, "open_root")
+	}
+
+	for _, rule := range cfg.Controls {
+		if matchRulePattern(rule.Match, symbol) {
+			badges = append(badges, rule.Badge)
+		}
+	}
+
+	if len(badges) == 0 {
+		return nil
+	}
+	slices.Sort(badges)
+	return slices.Compact(badges)
+}
+
+func classifySink(pkgPath, recvType, sel string, cfg Config) (graph.SinkClass, []string, bool) {
+	fullTarget := sel
+	if pkgPath != "" {
+		fullTarget = pkgPath + "." + sel
+	}
+	if recvType != "" {
+		fullTarget = recvType + "." + sel
+	}
+
+	// 1. Custom .shadesmar.yaml sink rules take precedence.
+	for _, rule := range cfg.Sinks {
+		if matchRulePattern(rule.Match, fullTarget) || matchRulePattern(rule.Match, sel) {
+			return rule.SinkClass, nil, true
+		}
+	}
+
+	// 2. Exec / Shell sinks.
+	if pkgPath == "os/exec" && (sel == "Command" || sel == "CommandContext") {
+		return graph.SinkExec, nil, true
+	}
+	if pkgPath == "syscall" && (sel == "Exec" || sel == "ForkExec") {
+		return graph.SinkExec, nil, true
+	}
+
+	// 3. Secrets / Env sinks.
+	if pkgPath == "os" && (sel == "Getenv" || sel == "LookupEnv" || sel == "Environ") {
+		return graph.SinkSecret, nil, true
+	}
+
+	// 4. Filesystem sinks (auto-tagging os.Root / os.OpenRoot with open_root).
+	if (pkgPath == "os" && sel == "OpenRoot") || strings.Contains(recvType, "os.Root") || recvType == "*Root" || recvType == "Root" {
+		switch sel {
+		case "OpenRoot", "Open", "OpenFile", "Create", "Remove", "RemoveAll", "Mkdir", "Rename", "Stat", "Lstat":
+			return graph.SinkFS, []string{"open_root"}, true
+		}
+	}
+	if pkgPath == "os" {
+		switch sel {
+		case "Open", "OpenFile", "ReadFile", "WriteFile", "Create", "CreateTemp", "Remove", "RemoveAll", "Rename", "Mkdir", "MkdirAll":
+			return graph.SinkFS, nil, true
+		}
+	}
+	if pkgPath == "io/ioutil" && (sel == "ReadFile" || sel == "WriteFile") {
+		return graph.SinkFS, nil, true
+	}
+
+	// 5. Outbound HTTP / SSRF sinks.
+	if pkgPath == "net/http" && (sel == "Get" || sel == "Post" || sel == "PostForm" || sel == "Head" || sel == "NewRequest" || sel == "NewRequestWithContext") {
+		return graph.SinkSSRF, nil, true
+	}
+	if strings.Contains(recvType, "http.Client") && (sel == "Do" || sel == "Get" || sel == "Post" || sel == "PostForm" || sel == "Head") {
+		return graph.SinkSSRF, nil, true
+	}
+	if pkgPath == "net" && (sel == "Dial" || sel == "DialTimeout") {
+		return graph.SinkSSRF, nil, true
+	}
+	if strings.Contains(recvType, "net.Dialer") && (sel == "Dial" || sel == "DialContext") {
+		return graph.SinkSSRF, nil, true
+	}
+
+	// 6. Crypto / TLS sinks.
+	if pkgPath == "crypto/tls" && (sel == "Dial" || sel == "DialWithDialer" || sel == "Client" || sel == "Server" || sel == "Listen") {
+		return graph.SinkTLS, nil, true
+	}
+
+	// 7. SQL / ORM / KV sinks.
+	if isSQLPackageOrReceiver(pkgPath, recvType) {
+		switch sel {
+		case "Query", "QueryContext", "QueryRow", "QueryRowContext", "Exec", "ExecContext", "Prepare", "PrepareContext",
+			"SendBatch", "Raw", "Find", "First", "Create", "Save", "Delete", "Where", "Do", "Get", "Set", "Del":
+			return graph.SinkSQL, nil, true
+		}
+	}
+
+	return "", nil, false
+}
+
+func isSQLPackageOrReceiver(pkgPath, recvType string) bool {
+	targets := []string{
+		"database/sql",
+		"github.com/jackc/pgx",
+		"gorm.io/gorm",
+		"github.com/redis/go-redis",
+		"github.com/go-redis/redis",
+	}
+	for _, t := range targets {
+		if strings.HasPrefix(pkgPath, t) || strings.Contains(recvType, t) {
+			return true
+		}
+	}
+	// Heuristic for common typed DB handles when external modules aren't resolved.
+	lowerRecv := strings.ToLower(recvType)
+	return strings.HasSuffix(lowerRecv, ".db") ||
+		strings.HasSuffix(lowerRecv, ".tx") ||
+		strings.HasSuffix(lowerRecv, ".conn") ||
+		strings.HasSuffix(lowerRecv, ".pool") ||
+		strings.Contains(lowerRecv, "sql.") ||
+		strings.Contains(lowerRecv, "gorm.") ||
+		strings.Contains(lowerRecv, "pgx") ||
+		strings.Contains(lowerRecv, "redis")
+}

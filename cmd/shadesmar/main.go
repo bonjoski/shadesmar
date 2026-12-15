@@ -14,6 +14,7 @@ import (
 	"strings"
 
 	"github.com/bonjoski/shadesmar/pkg/extract"
+	"github.com/bonjoski/shadesmar/pkg/extract/golang"
 	"github.com/bonjoski/shadesmar/pkg/version"
 )
 
@@ -221,6 +222,13 @@ func runExport(args []string, stdout io.Writer) error {
 	}
 
 	reg := extract.NewRegistry()
+	if err := reg.Register(golang.New()); err != nil {
+		return &FixForwardError{
+			Code:     "ERR_EXTRACTOR_INIT",
+			Message:  err.Error(),
+			ExitCode: exitFailClose,
+		}
+	}
 	g, err := reg.RunAll(context.Background(), *repo, extract.Request{})
 	if err != nil {
 		return &FixForwardError{

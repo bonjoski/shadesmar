@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -81,6 +83,43 @@ func TestCLIExportJSON(t *testing.T) {
 	raw := out.String()
 	if !strings.Contains(raw, `"nodes": []`) || !strings.Contains(raw, `"edges": []`) {
 		t.Fatalf("expected empty JSON arrays for nodes and edges, got:\n%s", raw)
+	}
+}
+
+func TestCLIExportJSONWithGoFixture(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module example.com/demo\n\ngo 1.27.5\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	src := `package main
+
+import (
+	"net/http"
+	"os/exec"
+)
+
+func main() {
+	http.HandleFunc("/run", runHandler)
+}
+
+func runHandler(w http.ResponseWriter, r *http.Request) {
+	_ = exec.Command("echo", "ok")
+}
+`
+	if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var out, errBuf bytes.Buffer
+	if code := run([]string{"export", "--repo", dir, "--json"}, &out, &errBuf); code != exitOK {
+		t.Fatalf("export exit = %d, stderr=%q", code, errBuf.String())
+	}
+	var g graph.ArchGraph
+	if err := json.Unmarshal(out.Bytes(), &g); err != nil {
+		t.Fatalf("decode export json: %v", err)
+	}
+	if len(g.Nodes) < 3 || len(g.Edges) < 2 {
+		t.Fatalf("expected extracted surface->domain->sink graph, got nodes=%d edges=%d", len(g.Nodes), len(g.Edges))
 	}
 }
 
