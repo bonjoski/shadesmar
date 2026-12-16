@@ -403,7 +403,7 @@ func sharedExec() {
 
 	// Verify r1 middleware does not leak onto r2 -> publicHandler.
 	for _, e := range g.Edges {
-		if strings.Contains(e.From, "public") && e.To == "middleware:RequireJWT" {
+		if strings.Contains(e.From, "public") && strings.Contains(e.To, "RequireJWT") {
 			t.Fatalf("r1 middleware leaked onto r2 route: %#v", e)
 		}
 		if strings.Contains(e.From, "publicHandler") && strings.HasPrefix(e.To, "sink:exec:") && !e.UnguardedRisk {
@@ -877,4 +877,3 @@ func main() {
 		t.Fatalf("expected no_go_packages warning for go.mod-only dir, got %v", gEmpty.Warnings)
 	}
 }
-

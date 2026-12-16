@@ -464,17 +464,43 @@ type graphBuilder struct {
 
 	nodesMap map[string]graph.Node
 	edgesMap map[string]graph.Edge
+
+	pendingRoutes         []pendingHTTPRoute
+	outerHandlers         []outerHandlerSite
+	pendingEmptyServers   []pendingEmptyServer
+	assignmentsByTarget   map[string][]assignmentSite
+	returnsByFunc         map[string][]returnSite
+	passedRouterArgs      map[string][]string
+	paramPassedFrom       map[string][]boundParamExpr
+	muxChildLinks         map[string][]muxChildLink
+	routerTargets         map[string]bool
+	httpServerVars        map[string]bool
+	serverHandlerAssigned map[string]bool
+	serverHasHandlerLit   map[string]bool
+	seenServerLits        map[*ast.CompositeLit]bool
+	pkgLevelVars          map[string]map[string]bool
 }
 
 func newGraphBuilder(cfg Config, files []*parsedFile, warnings []string) *graphBuilder {
 	gb := &graphBuilder{
-		cfg:          cfg,
-		files:        files,
-		warnings:     warnings,
-		funcsByKey:   make(map[string]*funcDef),
-		funcsByShort: make(map[string][]*funcDef),
-		nodesMap:     make(map[string]graph.Node),
-		edgesMap:     make(map[string]graph.Edge),
+		cfg:                   cfg,
+		files:                 files,
+		warnings:              warnings,
+		funcsByKey:            make(map[string]*funcDef),
+		funcsByShort:          make(map[string][]*funcDef),
+		nodesMap:              make(map[string]graph.Node),
+		edgesMap:              make(map[string]graph.Edge),
+		assignmentsByTarget:   make(map[string][]assignmentSite),
+		returnsByFunc:         make(map[string][]returnSite),
+		passedRouterArgs:      make(map[string][]string),
+		paramPassedFrom:       make(map[string][]boundParamExpr),
+		muxChildLinks:         make(map[string][]muxChildLink),
+		routerTargets:         make(map[string]bool),
+		httpServerVars:        make(map[string]bool),
+		serverHandlerAssigned: make(map[string]bool),
+		serverHasHandlerLit:   make(map[string]bool),
+		seenServerLits:        make(map[*ast.CompositeLit]bool),
+		pkgLevelVars:          make(map[string]map[string]bool),
 	}
 	gb.indexFunctions()
 	return gb
@@ -589,6 +615,7 @@ func (gb *graphBuilder) addEdge(e graph.Edge) {
 }
 
 func (gb *graphBuilder) run(ctx context.Context) {
+	gb.indexProgramBindings()
 	for _, pf := range gb.files {
 		if ctx.Err() != nil {
 			return
@@ -601,6 +628,9 @@ func (gb *graphBuilder) run(ctx context.Context) {
 			gb.scanEntrypointsInBlock(pf, fd, fd.Body, "", nil)
 		}
 	}
+	gb.propagateOuterHTTPMiddleware()
+	gb.extractJSONRPCMCPTools()
+	gb.extractCLISwitchCommands()
 }
 
 type middlewareRef struct {
@@ -677,8 +707,9 @@ func (gb *graphBuilder) inspectStmtForEntrypoints(pf *parsedFile, owner *ast.Fun
 					}
 					line := pf.fset.Position(arg.Pos()).Line
 					controls := classifyControl(mwName, gb.cfg)
+					mwID := gb.qualifyMiddlewareExprID(pf, arg, mwName)
 					mwNode := graph.Node{
-						ID:        "middleware:" + mwName,
+						ID:        mwID,
 						Layer:     graph.LayerMiddleware,
 						Kind:      "middleware",
 						Name:      mwName,
@@ -723,13 +754,38 @@ func (gb *graphBuilder) inspectStmtForEntrypoints(pf *parsedFile, owner *ast.Fun
 					if paramName := firstFuncLitParamName(bodyFn); paramName != "" && recvKey != "" {
 						subMW[paramName] = append([]middlewareRef(nil), mwByRecv[recvKey]...)
 					}
+					if selExpr, ok := x.Fun.(*ast.SelectorExpr); ok && bodyFn.Type != nil && bodyFn.Type.Params != nil && len(bodyFn.Type.Params.List) > 0 && len(bodyFn.Type.Params.List[0].Names) > 0 {
+						ownerKey := ownerFuncKey(pf, owner)
+						parentID := gb.exprTargetVarID(pf, ownerKey, selExpr.X)
+						childID := gb.exprTargetVarID(pf, ownerKey, bodyFn.Type.Params.List[0].Names[0])
+						if parentID != "" && childID != "" && parentID != childID {
+							gb.muxChildLinks[parentID] = append(gb.muxChildLinks[parentID], muxChildLink{childID: childID})
+						}
+					}
 					gb.scanEntrypointsInBlock(pf, owner, bodyFn.Body, subPrefix, subMW)
 					return false
 				}
 			}
 
+			// 2b. Router mount: r.Mount("/prefix", subRouter)
+			if sel == "Mount" && len(x.Args) >= 2 {
+				if selExpr, ok := x.Fun.(*ast.SelectorExpr); ok {
+					ownerKey := ownerFuncKey(pf, owner)
+					parentID := gb.exprTargetVarID(pf, ownerKey, selExpr.X)
+					subExpr, subMW, truncated := gb.unwrapInlineMiddlewareChain(pf, ownerKey, x.Args[len(x.Args)-1])
+					subID := gb.exprTargetVarID(pf, ownerKey, subExpr)
+					if parentID != "" && subID != "" && parentID != subID {
+						if truncated {
+							subMW = nil
+						}
+						gb.muxChildLinks[parentID] = append(gb.muxChildLinks[parentID], muxChildLink{childID: subID, mws: subMW})
+					}
+				}
+				return false
+			}
+
 			// 3. HTTP route handlers (net/http, chi, gin, echo)
-			if gb.tryExtractHTTPRoute(pf, x, sel, routePrefix, mwByRecv[recvKey]) {
+			if gb.tryExtractHTTPRoute(pf, owner, x, pkgPath, recvType, sel, routePrefix, mwByRecv[recvKey]) {
 				return false
 			}
 
@@ -759,7 +815,102 @@ func (gb *graphBuilder) inspectStmtForEntrypoints(pf *parsedFile, owner *ast.Fun
 	})
 }
 
-func (gb *graphBuilder) tryExtractHTTPRoute(pf *parsedFile, call *ast.CallExpr, sel, routePrefix string, mws []middlewareRef) bool {
+func ownerFuncKey(pf *parsedFile, owner *ast.FuncDecl) string {
+	if owner == nil || owner.Name == nil {
+		return ""
+	}
+	return makeFuncKey(pf.pkgPath, receiverTypeName(owner.Recv), owner.Name.Name)
+}
+
+func isValidHTTPMethodToken(s string) bool {
+	switch s {
+	case "GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS":
+		return true
+	default:
+		return false
+	}
+}
+
+func (gb *graphBuilder) unwrapInlineMiddlewareChain(pf *parsedFile, ownerKey string, targetExpr ast.Expr) (ast.Expr, []middlewareRef, bool) {
+	var chain []middlewareRef
+	var truncated bool
+	for steps := 0; steps < maxWrapperExprSteps; steps++ {
+		targetExpr = unwrapParens(targetExpr)
+		wrapCall, isCall := targetExpr.(*ast.CallExpr)
+		if !isCall || len(wrapCall.Args) == 0 {
+			break
+		}
+		if isHTTPTypeConversion(pf, wrapCall) {
+			targetExpr = wrapCall.Args[0]
+			continue
+		}
+		wrapName := wrapCallName(wrapCall)
+		if wrapName == "" {
+			break
+		}
+		nextArg := gb.pickInlineWrappedArg(pf, ownerKey, wrapCall)
+		if nextArg == nil {
+			break
+		}
+		if len(chain) >= maxWrapperDepth {
+			// Exceeded wrapper depth cap: continue peeling to the underlying handler without adding over-depth middleware guards.
+			truncated = true
+			targetExpr = nextArg
+			continue
+		}
+		wLine := pf.fset.Position(wrapCall.Pos()).Line
+		controls := classifyControl(wrapName, gb.cfg)
+		mwID := gb.qualifyMiddlewareCallID(pf, wrapCall, wrapName)
+		mwNode := graph.Node{
+			ID:        mwID,
+			Layer:     graph.LayerMiddleware,
+			Kind:      "middleware",
+			Name:      wrapName,
+			File:      pf.relPath,
+			StartLine: wLine,
+			EndLine:   wLine,
+			Controls:  controls,
+		}
+		gb.addNode(mwNode)
+		chain = append(chain, middlewareRef{
+			id:       mwNode.ID,
+			name:     wrapName,
+			file:     pf.relPath,
+			line:     wLine,
+			controls: controls,
+		})
+		targetExpr = nextArg
+	}
+	return targetExpr, chain, truncated
+}
+
+func (gb *graphBuilder) pickInlineWrappedArg(pf *parsedFile, ownerKey string, call *ast.CallExpr) ast.Expr {
+	if call == nil || len(call.Args) == 0 {
+		return nil
+	}
+	if len(call.Args) == 1 {
+		if def := gb.resolveCallToFuncDef(pf, call); def != nil && def.decl.Type != nil {
+			slots := flattenParamSlots(def.decl.Type.Params)
+			if len(slots) > 0 && !isHandlerOrRouterASTType(slots[0].typ) && !gb.isLikelyHandlerExpr(pf, ownerKey, call.Pos(), call.Args[0], 0) {
+				return nil
+			}
+		}
+		return call.Args[0]
+	}
+	return gb.pickWrappedHandlerArg(pf, ownerKey, call, call.Pos())
+}
+
+func (gb *graphBuilder) routeReceiverVarID(pf *parsedFile, ownerKey string, call *ast.CallExpr, pkgPath, recvType, sel string) string {
+	if recvType == "" && (pkgPath == "net/http" || (pkgPath == "" && callReceiverKey(call) == "http")) && (sel == "Handle" || sel == "HandleFunc") {
+		return "http.DefaultServeMux"
+	}
+	if selExpr, ok := call.Fun.(*ast.SelectorExpr); ok {
+		return gb.exprTargetVarID(pf, ownerKey, selExpr.X)
+	}
+	return ""
+}
+
+func (gb *graphBuilder) tryExtractHTTPRoute(pf *parsedFile, owner *ast.FuncDecl, call *ast.CallExpr, pkgPath, recvType, sel, routePrefix string, mws []middlewareRef) bool {
 	verb, ok := isHTTPVerbMethod(sel)
 	if !ok || len(call.Args) < 2 {
 		return false
@@ -777,10 +928,21 @@ func (gb *graphBuilder) tryExtractHTTPRoute(pf *parsedFile, call *ast.CallExpr, 
 		handlerArg = call.Args[2]
 	} else {
 		p, ok := stringLitValue(call.Args[0])
-		if !ok || !strings.HasPrefix(p, "/") {
+		if !ok {
 			return false
 		}
-		pattern = p
+		if strings.HasPrefix(p, "/") {
+			pattern = p
+		} else if verb == "HANDLE" {
+			if fields := strings.Fields(p); len(fields) == 2 && isValidHTTPMethodToken(fields[0]) && strings.HasPrefix(fields[1], "/") {
+				verb = fields[0]
+				pattern = fields[1]
+			} else {
+				return false
+			}
+		} else {
+			return false
+		}
 		handlerArg = call.Args[len(call.Args)-1]
 	}
 	if pattern == "" {
@@ -807,41 +969,26 @@ func (gb *graphBuilder) tryExtractHTTPRoute(pf *parsedFile, call *ast.CallExpr, 
 	gb.addNode(entryNode)
 
 	// Unwrap middleware wrappers like RequireAuth(adminHandler)
+	ownerKey := ownerFuncKey(pf, owner)
 	localMW := append([]middlewareRef(nil), mws...)
-	targetExpr := handlerArg
-	for {
-		wrapCall, isCall := targetExpr.(*ast.CallExpr)
-		if !isCall || len(wrapCall.Args) == 0 {
-			break
-		}
-		wrapName := exprName(wrapCall.Fun)
-		if wrapName == "" {
-			break
-		}
-		wLine := pf.fset.Position(wrapCall.Pos()).Line
-		controls := classifyControl(wrapName, gb.cfg)
-		mwNode := graph.Node{
-			ID:        "middleware:" + wrapName,
-			Layer:     graph.LayerMiddleware,
-			Kind:      "middleware",
-			Name:      wrapName,
-			File:      pf.relPath,
-			StartLine: wLine,
-			EndLine:   wLine,
-			Controls:  controls,
-		}
-		gb.addNode(mwNode)
-		localMW = append(localMW, middlewareRef{
-			id:       mwNode.ID,
-			name:     wrapName,
-			file:     pf.relPath,
-			line:     wLine,
-			controls: controls,
-		})
-		targetExpr = wrapCall.Args[len(wrapCall.Args)-1]
+	targetExpr, inlineMW, truncated := gb.unwrapInlineMiddlewareChain(pf, ownerKey, handlerArg)
+	if !truncated {
+		localMW = append(localMW, inlineMW...)
 	}
 
-	gb.linkEntrypointTarget(entryID, pf, targetExpr, localMW)
+	recvVarID := gb.routeReceiverVarID(pf, ownerKey, call, pkgPath, recvType, sel)
+	if recvVarID != "" {
+		gb.routerTargets[recvVarID] = true
+	}
+
+	gb.pendingRoutes = append(gb.pendingRoutes, pendingHTTPRoute{
+		entryID:    entryID,
+		pf:         pf,
+		ownerKey:   ownerKey,
+		recvVarID:  recvVarID,
+		targetExpr: targetExpr,
+		localMW:    localMW,
+	})
 	return true
 }
 
