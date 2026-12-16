@@ -321,3 +321,59 @@ func runCLI() {
 			sawCmd, sawCmdCtx, sawDial, sawDialTimeout, sawDialerDial, sawDialerCtx, g.Nodes)
 	}
 }
+
+func TestUnit03BuildConstraintCGoMarkersNoFalsePositives(t *testing.T) {
+	dir := t.TempDir()
+	writeFixtureFile(t, dir, "go.mod", "module example.com/buildtags\n\ngo 1.27.5\n")
+
+	// Pure-Go packages with negated OS or optional cgo build constraints must NOT emit cgo_degraded.
+	pureCases := []struct {
+		rel  string
+		body string
+	}{
+		{"notwin/a.go", "//go:build !windows\n\npackage notwin\nfunc F() {}\n"},
+		{"notunix/a.go", "//go:build !unix\n\npackage notunix\nfunc F() {}\n"},
+		{"linuxonly/a.go", "//go:build linux && !android\n\npackage linuxonly\nfunc F() {}\n"},
+		{"nocgo/a.go", "//go:build !cgo\n\npackage nocgo\nfunc F() {}\n"},
+		{"either/a.go", "//go:build cgo || purego\n\npackage either\nfunc F() {}\n"},
+	}
+	for _, tc := range pureCases {
+		writeFixtureFile(t, dir, tc.rel, tc.body)
+	}
+
+	// Packages requiring cgo in every branch MUST emit cgo_degraded.
+	writeFixtureFile(t, dir, "darwincgo/a.go", "//go:build darwin && cgo\n\npackage darwincgo\nfunc F() {}\n")
+	writeFixtureFile(t, dir, "multicgo/a.go", "//go:build (darwin && cgo) || (linux && cgo)\n\npackage multicgo\nfunc F() {}\n")
+
+	g := runExtract(t, dir, extract.Request{})
+
+	cgoWarnPkgs := make(map[string]bool)
+	for _, w := range g.Warnings {
+		if strings.HasPrefix(w, "cgo_degraded:") {
+			rest := strings.TrimPrefix(w, "cgo_degraded:")
+			pkg, _, _ := strings.Cut(rest, ":")
+			cgoWarnPkgs[pkg] = true
+		}
+	}
+
+	for _, purePkg := range []string{
+		"example.com/buildtags/notwin",
+		"example.com/buildtags/notunix",
+		"example.com/buildtags/linuxonly",
+		"example.com/buildtags/nocgo",
+		"example.com/buildtags/either",
+	} {
+		if cgoWarnPkgs[purePkg] {
+			t.Fatalf("unexpected cgo_degraded warning on pure-Go package %s: warnings=%v", purePkg, g.Warnings)
+		}
+	}
+
+	for _, reqPkg := range []string{
+		"example.com/buildtags/darwincgo",
+		"example.com/buildtags/multicgo",
+	} {
+		if !cgoWarnPkgs[reqPkg] {
+			t.Fatalf("expected cgo_degraded warning on cgo-required package %s: warnings=%v", reqPkg, g.Warnings)
+		}
+	}
+}

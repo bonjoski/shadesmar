@@ -491,13 +491,41 @@ func hasCGoMarkers(f *ast.File) bool {
 		}
 		for _, c := range cg.List {
 			if expr, err := constraint.Parse(c.Text); err == nil {
-				if !expr.Eval(func(tag string) bool { return tag != "cgo" }) {
+				if constraintRequiresCGo(expr) {
 					return true
 				}
 			}
 		}
 	}
 	return false
+}
+
+func constraintRequiresCGo(expr constraint.Expr) bool {
+	switch e := expr.(type) {
+	case *constraint.TagExpr:
+		return e.Tag == "cgo"
+	case *constraint.NotExpr:
+		return constraintForbidsNoCGo(e.X)
+	case *constraint.AndExpr:
+		return constraintRequiresCGo(e.X) || constraintRequiresCGo(e.Y)
+	case *constraint.OrExpr:
+		return constraintRequiresCGo(e.X) && constraintRequiresCGo(e.Y)
+	default:
+		return false
+	}
+}
+
+func constraintForbidsNoCGo(expr constraint.Expr) bool {
+	switch e := expr.(type) {
+	case *constraint.NotExpr:
+		return constraintRequiresCGo(e.X)
+	case *constraint.AndExpr:
+		return constraintForbidsNoCGo(e.X) && constraintForbidsNoCGo(e.Y)
+	case *constraint.OrExpr:
+		return constraintForbidsNoCGo(e.X) || constraintForbidsNoCGo(e.Y)
+	default:
+		return false
+	}
 }
 
 func toAllowedRelPath(absPath, rootDir, evalRoot string, allowed map[string]bool) (string, bool) {
