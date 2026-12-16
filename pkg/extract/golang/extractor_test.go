@@ -422,3 +422,95 @@ func sharedExec() {
 		t.Fatalf("expected unguarded edge from sharedExec to exec sink in diamond graph, got edges=%#v", g.Edges)
 	}
 }
+
+func TestExtractMCPCompositeLitAndEnvSecretHeuristics(t *testing.T) {
+	dir := t.TempDir()
+	writeFixtureFile(t, dir, "go.mod", "module example.com/mcpenv\n\ngo 1.27.5\n")
+	writeFixtureFile(t, dir, "mcp/mcp.go", `package mcp
+
+type Server struct{}
+type Tool struct {
+	Name string
+}
+
+func AddTool(s *Server, t *Tool, fn func(string)) {}
+func (s *Server) AddTool(name string, fn func(string)) {}
+`)
+	writeFixtureFile(t, dir, "main.go", `package main
+
+import (
+	"os"
+
+	"example.com/mcpenv/mcp"
+)
+
+func setup(server *mcp.Server, dynKey string) {
+	mcp.AddTool(server, &mcp.Tool{Name: "locksmith_get_secret"}, handleSecret)
+	server.AddTool("fetch_url", func(string) {})
+	_ = dynKey
+}
+
+func handleSecret(name string) {
+	_ = os.Getenv("API_TOKEN")
+	_ = os.Getenv("SSH_KEY_PATH")
+	_ = os.Getenv("TLS_CERT_FILE")
+	_ = os.Getenv("DB_PWD")
+	_, _ = os.LookupEnv("GITHUB_TOKEN")
+	_ = os.Getenv(name)
+	_ = os.Environ()
+
+	_ = os.Getenv("LOCKSMITH_AUDIT_PATH")
+	_ = os.Getenv("LOCKSMITH_AUDIT_IDENTITY")
+	_ = os.Getenv("HOME")
+	_ = os.Getenv("PATH")
+	_ = os.Getenv("PWD")
+	_ = os.Getenv("LOG_LEVEL")
+	_, _ = os.LookupEnv("XDG_CONFIG_HOME")
+
+	root, _ := os.OpenRoot(".")
+	if root != nil {
+		defer root.Close()
+		_ = root.MkdirAll("sub", 0o700)
+	}
+}
+`)
+
+	g := runExtract(t, dir, extract.Request{})
+
+	var hasLocksmithTool, hasFetchTool, hasServerTool bool
+	var secretLines []int
+	var hasRootMkdirAll bool
+
+	for _, n := range g.Nodes {
+		if n.Kind == "mcp_tool" {
+			switch n.Name {
+			case "locksmith_get_secret":
+				hasLocksmithTool = true
+			case "fetch_url":
+				hasFetchTool = true
+			case "server":
+				hasServerTool = true
+			}
+		}
+		if n.Layer == graph.LayerSink && n.SinkClass == graph.SinkSecret {
+			secretLines = append(secretLines, n.StartLine)
+		}
+		if n.Layer == graph.LayerSink && n.SinkClass == graph.SinkFS && n.Name == "*os.Root.MkdirAll" || (n.Layer == graph.LayerSink && n.SinkClass == graph.SinkFS && strings.HasSuffix(n.Name, ".MkdirAll") && slices.Contains(n.Controls, "open_root")) {
+			if slices.Contains(n.Controls, "open_root") {
+				hasRootMkdirAll = true
+			}
+		}
+	}
+
+	if !hasLocksmithTool || !hasFetchTool || hasServerTool {
+		t.Fatalf("unexpected MCP tool names: locksmith=%t fetch=%t server=%t nodes=%#v",
+			hasLocksmithTool, hasFetchTool, hasServerTool, g.Nodes)
+	}
+	if len(secretLines) != 7 {
+		t.Fatalf("expected 7 secret env sinks (API_TOKEN, SSH_KEY_PATH, TLS_CERT_FILE, DB_PWD, GITHUB_TOKEN, dynamic, Environ), got %d at lines %v",
+			len(secretLines), secretLines)
+	}
+	if !hasRootMkdirAll {
+		t.Fatalf("expected root.MkdirAll to be classified as SinkFS with open_root control")
+	}
+}

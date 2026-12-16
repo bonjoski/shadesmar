@@ -939,12 +939,7 @@ func (gb *graphBuilder) tryExtractMCPTool(pf *parsedFile, call *ast.CallExpr, se
 	if len(call.Args) == 0 {
 		return false
 	}
-	toolName := ""
-	if s, ok := stringLitValue(call.Args[0]); ok {
-		toolName = s
-	} else {
-		toolName = exprName(call.Args[0])
-	}
+	toolName := extractMCPToolName(call.Args)
 	if toolName == "" {
 		toolName = sel
 	}
@@ -963,6 +958,39 @@ func (gb *graphBuilder) tryExtractMCPTool(pf *parsedFile, call *ast.CallExpr, se
 		gb.linkEntrypointTarget(entryID, pf, call.Args[len(call.Args)-1], mws)
 	}
 	return true
+}
+
+func extractMCPToolName(args []ast.Expr) string {
+	for _, arg := range args {
+		expr := arg
+		if unary, ok := expr.(*ast.UnaryExpr); ok && unary.Op == token.AND {
+			expr = unary.X
+		}
+		if lit, ok := expr.(*ast.CompositeLit); ok {
+			for _, elt := range lit.Elts {
+				kv, ok := elt.(*ast.KeyValueExpr)
+				if !ok {
+					continue
+				}
+				key, ok := kv.Key.(*ast.Ident)
+				if !ok || key.Name != "Name" {
+					continue
+				}
+				if s, ok := stringLitValue(kv.Value); ok && strings.TrimSpace(s) != "" {
+					return s
+				}
+			}
+		}
+	}
+	for _, arg := range args {
+		if s, ok := stringLitValue(arg); ok && strings.TrimSpace(s) != "" {
+			return s
+		}
+	}
+	if len(args) > 0 {
+		return exprName(args[0])
+	}
+	return ""
 }
 
 func (gb *graphBuilder) linkEntrypointTarget(entryID string, pf *parsedFile, targetExpr ast.Expr, mws []middlewareRef) {
@@ -1107,8 +1135,13 @@ func (gb *graphBuilder) traceBlock(pf *parsedFile, body *ast.BlockStmt, callerID
 			if isNoisePackage(pkgPath) {
 				return true
 			}
+			var firstLit string
+			var hasFirstLit bool
+			if len(x.Args) > 0 {
+				firstLit, hasFirstLit = stringLitValue(x.Args[0])
+			}
 			// Check sinks first.
-			if sinkClass, sinkBadges, ok := classifySink(pkgPath, recvType, sel, gb.cfg); ok {
+			if sinkClass, sinkBadges, ok := classifySink(pkgPath, recvType, sel, firstLit, hasFirstLit, gb.cfg); ok {
 				line := pf.fset.Position(x.Pos()).Line
 				sinkLabel := sel
 				if pkgPath != "" {

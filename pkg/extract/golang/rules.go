@@ -109,7 +109,81 @@ func classifyControl(symbol string, cfg Config) []string {
 	return slices.Compact(badges)
 }
 
-func classifySink(pkgPath, recvType, sel string, cfg Config) (graph.SinkClass, []string, bool) {
+var benignExactEnvVars = map[string]bool{
+	"HOME":            true,
+	"USER":            true,
+	"LOGNAME":         true,
+	"PATH":            true,
+	"PWD":             true,
+	"SHELL":           true,
+	"TERM":            true,
+	"LANG":            true,
+	"LC_ALL":          true,
+	"TZ":              true,
+	"TMPDIR":          true,
+	"TEMP":            true,
+	"TMP":             true,
+	"CI":              true,
+	"NO_COLOR":        true,
+	"COLORTERM":       true,
+	"FORCE_COLOR":     true,
+	"DEBUG":           true,
+	"VERBOSE":         true,
+	"LOG_LEVEL":       true,
+	"PORT":            true,
+	"HOST":            true,
+	"ADDR":            true,
+	"BIND":            true,
+	"ENV":             true,
+	"GO_ENV":          true,
+	"APP_ENV":         true,
+	"XDG_CONFIG_HOME": true,
+	"XDG_DATA_HOME":   true,
+	"XDG_CACHE_HOME":  true,
+	"XDG_STATE_HOME":  true,
+	"XDG_RUNTIME_DIR": true,
+}
+
+var sensitiveEnvSubstrings = []string{
+	"SECRET", "TOKEN", "KEY", "PASS", "PASSWD", "_PWD",
+	"CRED", "AUTH", "COOKIE", "SESSION", "PRIVATE", "SIGNING",
+	"CERT", "JWT", "BEARER", "OAUTH", "API_", "_API",
+	"DSN", "CONN_STR", "DATABASE_URL", "REDIS_URL",
+	"AWS_", "GCP_", "AZURE_", "GITHUB_", "OPENAI_",
+	"ANTHROPIC_", "GEMINI_", "STRIPE_", "VAULT_",
+}
+
+var benignEnvSuffixes = []string{
+	"_PATH", "_DIR", "_FILE", "_IDENTITY", "_FORMAT", "_LEVEL",
+	"_TIMEOUT", "_ADDR", "_HOST", "_PORT", "_MODE", "_DEBUG",
+	"_VERBOSE", "_COLOR", "_LOCALE", "_TZ",
+}
+
+func isSecretEnvVar(name string, isLiteral bool) bool {
+	if !isLiteral {
+		return true
+	}
+	upper := strings.ToUpper(strings.TrimSpace(name))
+	if upper == "" {
+		return true
+	}
+	if benignExactEnvVars[upper] {
+		return false
+	}
+	for _, indicator := range sensitiveEnvSubstrings {
+		if strings.Contains(upper, indicator) {
+			return true
+		}
+	}
+	for _, suffix := range benignEnvSuffixes {
+		if strings.HasSuffix(upper, suffix) {
+			return false
+		}
+	}
+	return true
+}
+
+func classifySink(pkgPath, recvType, sel, firstLit string, hasFirstLit bool, cfg Config) (graph.SinkClass, []string, bool) {
 	fullTarget := sel
 	if pkgPath != "" {
 		fullTarget = pkgPath + "." + sel
@@ -134,14 +208,19 @@ func classifySink(pkgPath, recvType, sel string, cfg Config) (graph.SinkClass, [
 	}
 
 	// 3. Secrets / Env sinks.
-	if pkgPath == "os" && (sel == "Getenv" || sel == "LookupEnv" || sel == "Environ") {
-		return graph.SinkSecret, nil, true
+	if pkgPath == "os" {
+		if sel == "Environ" {
+			return graph.SinkSecret, nil, true
+		}
+		if (sel == "Getenv" || sel == "LookupEnv") && isSecretEnvVar(firstLit, hasFirstLit) {
+			return graph.SinkSecret, nil, true
+		}
 	}
 
 	// 4. Filesystem sinks (auto-tagging os.Root / os.OpenRoot with open_root).
 	if (pkgPath == "os" && sel == "OpenRoot") || strings.Contains(recvType, "os.Root") || recvType == "*Root" || recvType == "Root" {
 		switch sel {
-		case "OpenRoot", "Open", "OpenFile", "Create", "Remove", "RemoveAll", "Mkdir", "Rename", "Stat", "Lstat":
+		case "OpenRoot", "Open", "OpenFile", "Create", "Remove", "RemoveAll", "Mkdir", "MkdirAll", "Rename", "Stat", "Lstat":
 			return graph.SinkFS, []string{"open_root"}, true
 		}
 	}
