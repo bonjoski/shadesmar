@@ -10,12 +10,16 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"os/signal"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"github.com/bonjoski/shadesmar/pkg/diff"
 	"github.com/bonjoski/shadesmar/pkg/extract"
 	"github.com/bonjoski/shadesmar/pkg/extract/golang"
+	"github.com/bonjoski/shadesmar/pkg/graph"
+	"github.com/bonjoski/shadesmar/pkg/ui"
 	"github.com/bonjoski/shadesmar/pkg/version"
 )
 
@@ -41,10 +45,16 @@ func (e *FixForwardError) Error() string {
 }
 
 func main() {
-	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	os.Exit(runContext(ctx, os.Args[1:], os.Stdout, os.Stderr))
 }
 
 func run(args []string, stdout, stderr io.Writer) int {
+	return runContext(context.Background(), args, stdout, stderr)
+}
+
+func runContext(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
 		printUsage(stdout)
 		return exitOK
@@ -55,7 +65,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 
 	switch sub {
 	case "serve":
-		return handleErr(runServe(rest, stdout), stderr)
+		return handleErr(runServe(ctx, rest, stdout), stderr)
 	case "diff":
 		return handleErr(runDiff(rest, stdout), stderr)
 	case "export":
@@ -135,7 +145,11 @@ func parseFlags(fs *flag.FlagSet, args []string) error {
 	return nil
 }
 
-func runServe(args []string, stdout io.Writer) error {
+func runServe(ctx context.Context, args []string, stdout io.Writer) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
 	fs := newFlagSet("serve")
 	repo := fs.String("repo", ".", "path to local git repository")
 	diffRef := fs.String("diff", "", "optional base git ref for PR diff overlay")
@@ -167,8 +181,79 @@ func runServe(args []string, stdout io.Writer) error {
 		}
 	}
 
-	fmt.Fprintf(stdout, "shadesmar serve skeleton ready (repo=%s mode=%s diff=%q explain=%t); interactive UI wired in UNIT-04\n",
-		*repo, *mode, *diffRef, *explain)
+	var (
+		archGraph *graph.ArchGraph
+		delta     *diff.DeltaGraph
+		err       error
+	)
+	if *diffRef != "" {
+		delta, err = diff.Analyze(ctx, diff.Options{
+			RepoPath: *repo,
+			BaseRef:  *diffRef,
+		})
+		if err != nil {
+			if errors.Is(err, diff.ErrInvalidGitRef) {
+				return &FixForwardError{
+					Code:     "ERR_INVALID_GIT_REF",
+					Message:  err.Error(),
+					Hint:     "provide a standard branch, tag, or commit ref without leading '-' or '.'",
+					ExitCode: exitUsage,
+				}
+			}
+			return &FixForwardError{
+				Code:     "ERR_SERVE_DIFF_FAILED",
+				Message:  err.Error(),
+				Hint:     "verify --repo is a git repository and --diff ref exists",
+				ExitCode: exitFailClose,
+			}
+		}
+		archGraph = delta.Graph
+	} else {
+		reg := extract.NewRegistry()
+		if err := reg.Register(golang.New()); err != nil {
+			return &FixForwardError{
+				Code:     "ERR_EXTRACTOR_INIT",
+				Message:  err.Error(),
+				ExitCode: exitFailClose,
+			}
+		}
+		archGraph, err = reg.RunAll(ctx, *repo, extract.Request{})
+		if err != nil {
+			return &FixForwardError{
+				Code:     "ERR_SERVE_EXTRACT_FAILED",
+				Message:  err.Error(),
+				Hint:     "verify --repo points to a readable local directory",
+				ExitCode: exitFailClose,
+			}
+		}
+	}
+
+	srv, err := ui.NewServer(ui.Config{
+		Graph:          archGraph,
+		Delta:          delta,
+		InitialMode:    *mode,
+		ExplainEnabled: *explain,
+		Version:        version.Version,
+	})
+	if err != nil {
+		return &FixForwardError{
+			Code:     "ERR_UI_SERVER_INIT",
+			Message:  err.Error(),
+			ExitCode: exitFailClose,
+		}
+	}
+
+	fmt.Fprintf(stdout, "shadesmar explorer listening on %s\n", srv.URL())
+	fmt.Fprintf(stdout, "repo=%s mode=%s slices=%d nodes=%d edges=%d explain=%t\n",
+		archGraph.RepoName, *mode, len(archGraph.Slices), len(archGraph.Nodes), len(archGraph.Edges), *explain)
+
+	if err := srv.Serve(ctx); err != nil {
+		return &FixForwardError{
+			Code:     "ERR_UI_SERVER_FAILED",
+			Message:  err.Error(),
+			ExitCode: exitFailClose,
+		}
+	}
 	return nil
 }
 

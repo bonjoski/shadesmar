@@ -1,13 +1,17 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/bonjoski/shadesmar/pkg/diff"
 	"github.com/bonjoski/shadesmar/pkg/graph"
@@ -133,12 +137,6 @@ func TestCLIServeModeAndGitRefValidation(t *testing.T) {
 
 	out.Reset()
 	errBuf.Reset()
-	if code := run([]string{"serve", "--mode", "security", "--diff", "origin/main"}, &out, &errBuf); code != exitOK {
-		t.Fatalf("serve valid exit = %d, stderr=%q", code, errBuf.String())
-	}
-
-	out.Reset()
-	errBuf.Reset()
 	if code := run([]string{"diff", "--base", "--upload-pack=evil"}, &out, &errBuf); code != exitUsage {
 		t.Fatalf("diff flag injection exit = %d, want %d", code, exitUsage)
 	}
@@ -146,6 +144,141 @@ func TestCLIServeModeAndGitRefValidation(t *testing.T) {
 	errBuf.Reset()
 	if code := run([]string{"serve", "--diff", "-c core.pager=id"}, &out, &errBuf); code != exitUsage {
 		t.Fatalf("serve git ref injection exit = %d, want %d", code, exitUsage)
+	}
+}
+
+func TestCLIServeLiveHTTPAndShutdown(t *testing.T) {
+	dir := t.TempDir()
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+		cmd.Env = append(os.Environ(),
+			"GIT_CONFIG_NOSYSTEM=1",
+			"GIT_CONFIG_GLOBAL=/dev/null",
+			"GIT_AUTHOR_NAME=Tester",
+			"GIT_AUTHOR_EMAIL=tester@example.com",
+			"GIT_COMMITTER_NAME=Tester",
+			"GIT_COMMITTER_EMAIL=tester@example.com",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, string(out))
+		}
+	}
+	runGit("init", "-b", "main")
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module example.com/cliserve\n\ngo 1.27.5\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	baseGo := `package main
+
+import "net/http"
+
+func main() {
+	http.HandleFunc("/health", health)
+}
+
+func health(w http.ResponseWriter, r *http.Request) {}
+`
+	if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte(baseGo), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", "-A")
+	runGit("commit", "--no-gpg-sign", "-m", "base")
+
+	headGo := `package main
+
+import (
+	"net/http"
+	"os/exec"
+)
+
+func main() {
+	http.HandleFunc("/health", health)
+	http.HandleFunc("/run", runCmd)
+}
+
+func health(w http.ResponseWriter, r *http.Request) {}
+func runCmd(w http.ResponseWriter, r *http.Request) {
+	_ = exec.Command("id")
+}
+`
+	if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte(headGo), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	pr, pw, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = pr.Close() }()
+
+	var errBuf bytes.Buffer
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	exitCh := make(chan int, 1)
+	go func() {
+		defer func() { _ = pw.Close() }()
+		exitCh <- runContext(ctx, []string{"serve", "--repo", dir, "--mode", "security", "--diff", "main"}, pw, &errBuf)
+	}()
+
+	reader := bufio.NewReader(pr)
+	line, err := reader.ReadString('\n')
+	if err != nil {
+		t.Fatalf("read serve output: %v", err)
+	}
+	const prefix = "shadesmar explorer listening on "
+	if !strings.HasPrefix(line, prefix) {
+		t.Fatalf("unexpected serve startup line: %q", line)
+	}
+	launchURL := strings.TrimSpace(strings.TrimPrefix(line, prefix))
+	baseURL, token, ok := strings.Cut(launchURL, "/#token=")
+	if !ok || !strings.HasPrefix(baseURL, "http://127.0.0.1:") || len(token) != 64 {
+		t.Fatalf("unexpected launch URL %q", launchURL)
+	}
+
+	client := &http.Client{Timeout: 3 * time.Second}
+	resp, err := client.Get(baseURL + "/")
+	if err != nil {
+		t.Fatalf("GET /: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET / status = %d, want 200", resp.StatusCode)
+	}
+
+	// /api/graph without token -> 401
+	unauthResp, err := client.Get(baseURL + "/api/graph")
+	if err != nil {
+		t.Fatalf("GET /api/graph unauth: %v", err)
+	}
+	_ = unauthResp.Body.Close()
+	if unauthResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("GET /api/graph unauth status = %d, want 401", unauthResp.StatusCode)
+	}
+
+	// /api/graph with token -> 200
+	req, err := http.NewRequest(http.MethodGet, baseURL+"/api/graph", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("X-Shadesmar-Token", token)
+	authResp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("GET /api/graph auth: %v", err)
+	}
+	var g graph.ArchGraph
+	if err := json.NewDecoder(authResp.Body).Decode(&g); err != nil {
+		_ = authResp.Body.Close()
+		t.Fatalf("decode /api/graph: %v", err)
+	}
+	_ = authResp.Body.Close()
+	if authResp.StatusCode != http.StatusOK || len(g.Slices) < 2 {
+		t.Fatalf("unexpected /api/graph response: status=%d slices=%d", authResp.StatusCode, len(g.Slices))
+	}
+
+	cancel()
+	if code := <-exitCh; code != exitOK {
+		t.Fatalf("serve exit = %d, stderr=%q", code, errBuf.String())
 	}
 }
 

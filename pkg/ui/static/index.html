@@ -1,0 +1,175 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Shadesmar — Feature &amp; Security Explorer</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <a href="#main-canvas" class="skip-link visually-hidden">Skip to swimlane</a>
+
+  <header class="topbar">
+    <div class="brand-group">
+      <div class="brand-mark" aria-hidden="true">S</div>
+      <div class="brand-text">
+        <h1>Shadesmar</h1>
+        <p id="repo-meta" class="repo-meta">Loading repository...</p>
+      </div>
+    </div>
+
+    <div class="mode-tablist" role="tablist" aria-label="Explorer mode">
+      <button type="button" role="tab" id="tab-architecture" class="mode-tab" data-mode="architecture" aria-selected="true" tabindex="0">Architecture</button>
+      <button type="button" role="tab" id="tab-security" class="mode-tab" data-mode="security" aria-selected="false" tabindex="-1">Security &amp; Trust Boundaries</button>
+      <button type="button" role="tab" id="tab-diff" class="mode-tab" data-mode="diff" aria-selected="false" tabindex="-1">PR Diff</button>
+    </div>
+
+    <div class="search-group">
+      <label for="filter-input" class="visually-hidden">Filter slices, nodes, controls, or sinks</label>
+      <input id="filter-input" type="search" placeholder="Filter routes, sinks, controls..." autocomplete="off">
+    </div>
+  </header>
+
+  <section id="token-gate" class="token-gate" hidden aria-labelledby="token-gate-title">
+    <div class="token-card">
+      <h2 id="token-gate-title">Session Token Required</h2>
+      <p>Paste the CSPRNG session token printed by <code>shadesmar serve</code> (or open the full launch URL with <code>#token=...</code>).</p>
+      <form id="token-form" class="token-form">
+        <label for="token-input">Session token</label>
+        <input id="token-input" type="password" autocomplete="off" required placeholder="64-hex session token">
+        <button type="submit" class="btn-primary">Unlock Local Explorer</button>
+      </form>
+      <p id="token-error" class="token-error" hidden></p>
+    </div>
+  </section>
+
+  <div id="workspace" class="workspace">
+    <nav class="sidebar" aria-label="Feature slices and sinks">
+      <section class="sidebar-section">
+        <div class="sidebar-header">
+          <h2>Feature Slices</h2>
+          <span id="slice-count-badge" class="pill pill-muted">0</span>
+        </div>
+        <ul id="slice-list" class="nav-list"></ul>
+      </section>
+
+      <section class="sidebar-section">
+        <div class="sidebar-header">
+          <h2>Sinks &amp; Blast Radius</h2>
+          <span id="sink-count-badge" class="pill pill-muted">0</span>
+        </div>
+        <ul id="sink-list" class="nav-list"></ul>
+      </section>
+
+      <section id="findings-sidebar-section" class="sidebar-section" hidden>
+        <div class="sidebar-header">
+          <h2>PR Trust Findings</h2>
+          <span id="finding-count-badge" class="pill pill-muted">0</span>
+        </div>
+        <ul id="finding-list" class="nav-list"></ul>
+      </section>
+    </nav>
+
+    <main id="main-canvas" class="main-canvas" tabindex="-1">
+      <section class="kpi-strip" aria-label="Repository summary">
+        <div class="kpi-card">
+          <span class="kpi-label">Slices</span>
+          <strong id="kpi-slices" class="kpi-value">0</strong>
+        </div>
+        <div class="kpi-card">
+          <span class="kpi-label">Nodes</span>
+          <strong id="kpi-nodes" class="kpi-value">0</strong>
+        </div>
+        <div class="kpi-card">
+          <span class="kpi-label">Edges</span>
+          <strong id="kpi-edges" class="kpi-value">0</strong>
+        </div>
+        <div class="kpi-card kpi-danger">
+          <span class="kpi-label">Unguarded Sinks</span>
+          <strong id="kpi-unguarded" class="kpi-value">0</strong>
+        </div>
+        <div id="kpi-diff-card" class="kpi-card" hidden>
+          <span class="kpi-label">PR Delta</span>
+          <strong id="kpi-diff" class="kpi-value">No diff</strong>
+        </div>
+      </section>
+
+      <section id="mode-banner" class="mode-banner" aria-live="polite" hidden>
+        <div class="mode-banner-text">
+          <strong id="mode-banner-title"></strong>
+          <p id="mode-banner-detail"></p>
+        </div>
+        <button type="button" id="clear-blast-btn" class="btn-secondary" hidden>Clear Blast Radius</button>
+      </section>
+
+      <section class="slice-toolbar">
+        <div class="slice-heading">
+          <h2 id="active-slice-title">Select a Feature Slice</h2>
+          <p id="active-slice-subtitle" class="slice-subtitle"></p>
+        </div>
+        <div id="active-slice-badges" class="badge-row"></div>
+      </section>
+
+      <div id="swimlane-stage" class="swimlane-stage">
+        <svg id="edge-layer" class="edge-layer" aria-label="Causal and trust-boundary edges"></svg>
+        <div class="swimlane-grid">
+          <section class="lane" data-layer="surface" aria-labelledby="lane-title-surface">
+            <header class="lane-header">
+              <h3 id="lane-title-surface">1. Surface</h3>
+              <span id="count-surface" class="pill pill-muted">0</span>
+            </header>
+            <div id="lane-surface" class="lane-cards"></div>
+          </section>
+
+          <section class="lane" data-layer="middleware" aria-labelledby="lane-title-middleware">
+            <header class="lane-header">
+              <h3 id="lane-title-middleware">2. Middleware / Controls</h3>
+              <span id="count-middleware" class="pill pill-muted">0</span>
+            </header>
+            <div id="lane-middleware" class="lane-cards"></div>
+          </section>
+
+          <section class="lane" data-layer="domain" aria-labelledby="lane-title-domain">
+            <header class="lane-header">
+              <h3 id="lane-title-domain">3. Domain / Service</h3>
+              <span id="count-domain" class="pill pill-muted">0</span>
+            </header>
+            <div id="lane-domain" class="lane-cards"></div>
+          </section>
+
+          <section class="lane" data-layer="sink" aria-labelledby="lane-title-sink">
+            <header class="lane-header">
+              <h3 id="lane-title-sink">4. Data &amp; Security Sinks</h3>
+              <span id="count-sink" class="pill pill-muted">0</span>
+            </header>
+            <div id="lane-sink" class="lane-cards"></div>
+          </section>
+        </div>
+      </div>
+
+      <section id="diff-panel" class="diff-panel" hidden aria-labelledby="diff-panel-title">
+        <div class="diff-panel-header">
+          <h2 id="diff-panel-title">PR Diff &amp; Removed Elements</h2>
+          <span id="diff-ref-badge" class="pill pill-muted"></span>
+        </div>
+        <div id="diff-panel-body" class="diff-panel-body"></div>
+      </section>
+    </main>
+
+    <aside id="inspector-drawer" class="inspector-drawer" aria-label="Node and Edge Inspector" hidden>
+      <div class="inspector-header">
+        <div>
+          <span id="inspector-type-pill" class="pill">Inspector</span>
+          <h2 id="inspector-title">Nothing Selected</h2>
+        </div>
+        <button type="button" id="inspector-close" class="btn-icon" aria-label="Close inspector">Close</button>
+      </div>
+      <div id="inspector-body" class="inspector-body"></div>
+    </aside>
+  </div>
+
+  <div id="status-live" class="visually-hidden" aria-live="polite"></div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

@@ -263,6 +263,7 @@ func TestSliceIgnoresLeakedEdgeGuardsThroughSharedNonControlMiddleware(t *testin
 			{ID: "surface:http:GET /public", Layer: LayerSurface, Kind: "http_route", Name: "GET /public"},
 			{ID: "middleware:RequireJWT", Layer: LayerMiddleware, Kind: "middleware", Name: "RequireJWT", Controls: []string{"auth_jwt"}},
 			{ID: "middleware:LogMW", Layer: LayerMiddleware, Kind: "middleware", Name: "LogMW"},
+			{ID: "middleware:AuditMW", Layer: LayerMiddleware, Kind: "middleware", Name: "AuditMW"},
 			{ID: "domain:sharedHandler", Layer: LayerDomain, Kind: "func", Name: "sharedHandler"},
 			{ID: "sink:exec:cmd", Layer: LayerSink, Kind: "sink", SinkClass: SinkExec, Name: "os/exec.Command"},
 		},
@@ -270,7 +271,8 @@ func TestSliceIgnoresLeakedEdgeGuardsThroughSharedNonControlMiddleware(t *testin
 			{From: "surface:http:POST /private", To: "middleware:RequireJWT", Kind: EdgeRoutesTo, Controls: []string{"auth_jwt"}},
 			{From: "middleware:RequireJWT", To: "middleware:LogMW", Kind: EdgeRoutesTo, Controls: []string{"auth_jwt"}},
 			{From: "surface:http:GET /public", To: "middleware:LogMW", Kind: EdgeRoutesTo},
-			{From: "middleware:LogMW", To: "domain:sharedHandler", Kind: EdgeGuards, Controls: []string{"auth_jwt"}},
+			{From: "middleware:LogMW", To: "middleware:AuditMW", Kind: EdgeRoutesTo, Controls: []string{"auth_jwt"}},
+			{From: "middleware:AuditMW", To: "domain:sharedHandler", Kind: EdgeGuards, Controls: []string{"auth_jwt"}},
 			{From: "domain:sharedHandler", To: "sink:exec:cmd", Kind: EdgeReadsWrites, Controls: []string{"auth_jwt"}, UnguardedRisk: true},
 		},
 	}
@@ -294,7 +296,54 @@ func TestSliceIgnoresLeakedEdgeGuardsThroughSharedNonControlMiddleware(t *testin
 						t.Fatalf("GET /public leaked auth_jwt via shared LogMW: %#v", e)
 					}
 				}
+				if (e.Kind == EdgeGuards || (e.Kind == EdgeRoutesTo && e.From != sl.Entrypoint.ID)) && slices.Contains(e.Controls, "auth_jwt") {
+					t.Fatalf("GET /public leaked auth_jwt badge on non-sink edge %#v", e)
+				}
 			}
 		}
+	}
+}
+
+func TestLookupReverseBlastRadiusIgnoresDiffRemovedEdges(t *testing.T) {
+	overlay := &ArchGraph{
+		Nodes: []Node{
+			{ID: "surface:http:GET /fixed", Layer: LayerSurface, Kind: "http_route", Name: "GET /fixed"},
+			{ID: "middleware:RequireJWT", Layer: LayerMiddleware, Kind: "middleware", Name: "RequireJWT", Controls: []string{"auth_jwt"}, DiffState: DiffAdded},
+			{ID: "domain:handler", Layer: LayerDomain, Kind: "func", Name: "handler"},
+			{ID: "sink:exec:cmd", Layer: LayerSink, Kind: "sink", SinkClass: SinkExec, Name: "os/exec.Command", ReverseReachableFrom: []string{"surface:http:GET /fixed"}},
+		},
+		Edges: []Edge{
+			{From: "surface:http:GET /fixed", To: "middleware:RequireJWT", Kind: EdgeRoutesTo, Controls: []string{"auth_jwt"}, DiffState: DiffAdded},
+			{From: "middleware:RequireJWT", To: "domain:handler", Kind: EdgeGuards, Controls: []string{"auth_jwt"}, DiffState: DiffAdded},
+			{From: "domain:handler", To: "sink:exec:cmd", Kind: EdgeReadsWrites, Controls: []string{"auth_jwt"}, UnguardedRisk: false},
+		},
+		Slices: []FeatureSlice{
+			{
+				FeatureID:  "surface:http:GET /fixed",
+				Entrypoint: Node{ID: "surface:http:GET /fixed", Layer: LayerSurface, Kind: "http_route", Name: "GET /fixed"},
+				Nodes: []Node{
+					{ID: "surface:http:GET /fixed", Layer: LayerSurface, Kind: "http_route", Name: "GET /fixed"},
+					{ID: "middleware:RequireJWT", Layer: LayerMiddleware, Kind: "middleware", Name: "RequireJWT", Controls: []string{"auth_jwt"}, DiffState: DiffAdded},
+					{ID: "domain:handler", Layer: LayerDomain, Kind: "func", Name: "handler"},
+					{ID: "sink:exec:cmd", Layer: LayerSink, Kind: "sink", SinkClass: SinkExec, Name: "os/exec.Command"},
+				},
+				Edges: []Edge{
+					{From: "surface:http:GET /fixed", To: "domain:handler", Kind: EdgeRoutesTo, DiffState: DiffRemoved},
+					{From: "surface:http:GET /fixed", To: "middleware:RequireJWT", Kind: EdgeRoutesTo, Controls: []string{"auth_jwt"}, DiffState: DiffAdded},
+					{From: "middleware:RequireJWT", To: "domain:handler", Kind: EdgeGuards, Controls: []string{"auth_jwt"}, DiffState: DiffAdded},
+					{From: "domain:handler", To: "sink:exec:cmd", Kind: EdgeReadsWrites, UnguardedRisk: true, DiffState: DiffRemoved},
+					{From: "domain:handler", To: "sink:exec:cmd", Kind: EdgeReadsWrites, Controls: []string{"auth_jwt"}, UnguardedRisk: false, DiffState: DiffAdded},
+				},
+				UnguardedSinkCount: 0,
+			},
+		},
+	}
+
+	br, ok := overlay.LookupReverseBlastRadius("sink:exec:cmd")
+	if !ok {
+		t.Fatal("expected blast radius result for sink:exec:cmd")
+	}
+	if len(br.UnguardedEntrypoints) != 0 {
+		t.Fatalf("expected 0 unguarded entrypoints after DiffRemoved path, got %v", br.UnguardedEntrypoints)
 	}
 }

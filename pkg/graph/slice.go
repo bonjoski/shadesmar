@@ -172,10 +172,13 @@ func (g *ArchGraph) LookupReverseBlastRadius(targetID string) (ReverseBlastRadiu
 	var affectedSlices []string
 	var unguardedEPs []string
 	for _, sl := range g.Slices {
+		if sl.Entrypoint.DiffState == DiffRemoved {
+			continue
+		}
 		containsTarget := sl.Entrypoint.ID == targetID
 		if !containsTarget {
 			for _, n := range sl.Nodes {
-				if n.ID == targetID {
+				if n.DiffState != DiffRemoved && n.ID == targetID {
 					containsTarget = true
 					break
 				}
@@ -215,8 +218,14 @@ func (g *ArchGraph) LookupReverseBlastRadius(targetID string) (ReverseBlastRadiu
 }
 
 func sliceReachesTargetUnguarded(sl FeatureSlice, target Node) bool {
+	if sl.Entrypoint.DiffState == DiffRemoved || target.DiffState == DiffRemoved {
+		return false
+	}
 	if target.Layer == LayerSink {
 		for _, e := range sl.Edges {
+			if e.DiffState == DiffRemoved {
+				continue
+			}
 			if e.To == target.ID && e.UnguardedRisk {
 				return true
 			}
@@ -228,9 +237,15 @@ func sliceReachesTargetUnguarded(sl FeatureSlice, target Node) bool {
 	nodeMap := make(map[string]Node, len(sl.Nodes))
 	adj := make(map[string][]Edge, len(sl.Nodes))
 	for _, n := range sl.Nodes {
+		if n.DiffState == DiffRemoved {
+			continue
+		}
 		nodeMap[n.ID] = n
 	}
 	for _, e := range sl.Edges {
+		if e.DiffState == DiffRemoved {
+			continue
+		}
 		adj[e.From] = append(adj[e.From], e)
 	}
 	unguardedReached, _ := analyzeSlicePaths(sl.Entrypoint, nodeMap, adj)
@@ -405,9 +420,16 @@ func buildSingleSlice(ep Node, nodeByID map[string]Node, adj map[string][]Edge, 
 			if isUnguarded {
 				unguardedSinks[targetNode.ID] = true
 			}
-		} else if e.Kind == EdgeCalls {
-			edgeControls := append([]string(nil), forwardControls[e.From]...)
+		} else {
+			edgeControls := make([]string, 0, len(forwardControls[e.From])+len(targetNode.Controls)+len(e.Controls))
+			edgeControls = append(edgeControls, forwardControls[e.From]...)
 			edgeControls = append(edgeControls, targetNode.Controls...)
+			// Only preserve raw edge Controls on edges directly leaving the slice entrypoint
+			// (matching computeUnguardedReachability and computeForwardControls), preventing
+			// cross-entrypoint control leaks on shared EdgeGuards/EdgeRoutesTo/EdgeCalls edges.
+			if e.From == ep.ID && (e.Kind == EdgeRoutesTo || e.Kind == EdgeGuards) {
+				edgeControls = append(edgeControls, e.Controls...)
+			}
 			updated.Controls = dedupSorted(edgeControls)
 		}
 		sliceEdges = append(sliceEdges, updated)
