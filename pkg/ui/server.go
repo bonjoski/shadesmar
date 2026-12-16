@@ -241,9 +241,11 @@ func (s *Server) Serve(ctx context.Context) error {
 	case err := <-errCh:
 		return err
 	case <-ctx.Done():
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
-		_ = s.httpSrv.Shutdown(shutdownCtx)
+		if err := s.httpSrv.Shutdown(shutdownCtx); err != nil {
+			_ = s.httpSrv.Close()
+		}
 		return <-errCh
 	}
 }

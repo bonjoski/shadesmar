@@ -15,46 +15,87 @@
 
 ## Overview & Architecture
 
-**Shadesmar** maps Go codebases (HTTP/gRPC services, Cobra/flag CLIs, and MCP servers) into clickable **4-layer vertical feature slices** (`surface → middleware → domain → sink`) with a first-class **Security & Trust-Boundary Lens**, reverse sink-to-entrypoint blast-radius lookup, PR diff overlays, and canonical JSON export for `coppermind` and `dustbringer`.
+**Shadesmar** maps Go codebases (`net/http`, `chi`, `gin`, `echo`, `grpc`, `cobra`/`flag` CLIs, and MCP tool servers) into clickable **4-layer vertical feature slices** (`surface → middleware → domain → sink`) with a first-class **Security & Trust-Boundary Lens**, **Reverse Blast-Radius Lookup**, hardened **PR Diff Overlays**, optional loopback **Node Explanations**, and deterministic JSON export for [`coppermind`](https://github.com/bonjoski/coppermind) and [`dustbringer`](https://github.com/bonjoski/dustbringer).
 
 ```mermaid
 flowchart LR
-    Repo["Local Git Repo<br/>(os.OpenRoot + hardened git)"] --> Extract["pkg/extract: LayerExtractor<br/>(surface, middleware, domain, sink)"]
-    Extract --> Graph["pkg/graph: ArchGraph & FeatureSlices<br/>(sql, exec, fs, ssrf, tls, secret)"]
-    Graph --> CLI["cmd/shadesmar (UB-CLI-v2)<br/>serve | diff | export | doctor"]
-    Graph --> Export["shadesmar export --json<br/>(coppermind • dustbringer)"]
+    Repo["Local Git Repo<br/>(os.OpenRoot + Hardened Git)"] --> Extract["pkg/extract: LayerExtractor<br/>(surface, middleware, domain, sink)"]
+    Extract --> Graph["pkg/graph: FeatureSlices & Reverse Index<br/>(sql, exec, fs, ssrf, tls, secret)"]
+    Graph --> Diff["pkg/diff: Base vs Head DeltaGraph<br/>(new_unguarded_path, removed_control)"]
+    Diff --> UI["pkg/ui: Hardened 127.0.0.1:0 SPA<br/>(Architecture | Security & Trust Boundaries | PR Diff)"]
+    Diff --> Export["shadesmar export --json<br/>(coppermind • dustbringer)"]
+    UI -.->|"--explain"| Explain["pkg/explain: Loopback Ollama / Zero-Key MCP<br/>(&lt;untrusted_artifact&gt; fenced)"]
 ```
+
+### 4-Layer Feature Slices, 6 Sink Classes & 3 Explorer Modes
+
+| Layer | What Shadesmar Maps |
+| :--- | :--- |
+| **`1. surface`** | HTTP/gRPC routes (`net/http`, `chi`, `gin`, `echo`, `Register*Server`), Cobra/`flag` CLI subcommands, and MCP tools (`AddTool`/`RegisterTool`/`NewTool`). |
+| **`2. middleware`** | Router-group `Use` chains, handler wrappers, and custom rules producing `auth_jwt`, `auth_rbac`, `input_validation`, `rate_limit`, `open_root`, and `tls_strict` badges. |
+| **`3. domain`** | Intra-repo functions/methods traced along call paths with stdlib formatting/logging noise pruned to keep slices focused (10–30 nodes). |
+| **`4. sink`** | All 6 privileged sink classes: **`sql`** (`database/sql`, `pgx`, `gorm`, `redis`), **`exec`** (`os/exec`, `syscall.Exec`), **`fs`** (`os.*`, `os.OpenRoot`), **`ssrf`** (`net/http`, `net.Dial`), **`tls`** (`crypto/tls`), and **`secret`** (`os.Getenv`/`LookupEnv`). |
+
+Switch instantaneously between **three equal top-bar UI modes** in `shadesmar serve`:
+- **Architecture:** Explore clean feature slices from entrypoint to sink.
+- **Security & Trust Boundaries:** Sort unguarded slices first, highlight unguarded `Untrusted → Sink` paths in red dashed edges, and click any sink for **Reverse Blast Radius**.
+- **PR Diff (`--diff main`):** Overlay added, modified, and removed nodes/edges alongside `new_unguarded_path` and `removed_control` trust findings.
 
 ## Install
 
 ```bash
+# Official Homebrew tap (macOS / Linux)
 brew install bonjoski/tap/shadesmar
-```
 
-Or build from source (zero CGo, Go 1.27+):
-
-```bash
+# Or build from source (zero CGo, Go 1.27+)
 go install github.com/bonjoski/shadesmar/cmd/shadesmar@latest
 ```
 
 ## 💡 Core Use Cases & Recipes
 
+See the full walkthroughs in **[docs/use-cases/](docs/use-cases/README.md)**:
+- **[01 — Interactive Feature & Security Explorer](docs/use-cases/01-interactive-feature-and-security-explorer.md)** (`shadesmar serve`, 3 UI modes, Reverse Blast Radius, `.shadesmar.yaml`, `--explain`)
+- **[02 — PR Diff & Trust-Boundary Review](docs/use-cases/02-pr-diff-and-trust-boundary-review.md)** (`shadesmar diff --base main --fail-on-unguarded`)
+- **[03 — Coppermind & Dustbringer Export](docs/use-cases/03-coppermind-and-dustbringer-export.md)** (`shadesmar export --json` + `shadesmar explain`)
+
+### Quickstart Recipes
+
 1. **Verify local toolchain & loopback safety:**
    ```bash
    shadesmar doctor --json
    ```
-2. **Export canonical architecture graph JSON:**
+2. **Launch the hardened `127.0.0.1:0` explorer in Security mode with PR Diff overlay:**
    ```bash
-   shadesmar export --repo . --json
+   shadesmar serve --mode security --diff main --explain
    ```
-3. **Inspect PR trust-boundary changes against `main`:**
+3. **Gate a branch/PR on unguarded paths or removed security controls (`exit 10` on regression):**
    ```bash
-   shadesmar diff --base main --json
+   shadesmar diff --base main --fail-on-unguarded
    ```
-4. **Launch the local interactive explorer:**
+4. **Export canonical `shadesmar.graph.v1` JSON to `coppermind` and `dustbringer`:**
    ```bash
-   shadesmar serve --mode security --diff main
+   shadesmar export --repo . --compact --json | coppermind remember --category architecture --scope bonjoski/<repo> -
+   shadesmar export --repo . --json | dustbringer check --targets-from -
    ```
+5. **Explain a specific sink node locally (loopback Ollama or zero-key MCP prepare/submit):**
+   ```bash
+   shadesmar explain --repo . --node "sink:exec:os/exec.Command:main.go:14" --prepare --json
+   ```
+
+### Optional `.shadesmar.yaml` Rules
+
+```yaml
+controls:
+  - match: VerifySession
+    badge: auth_session
+sinks:
+  - match: internalDB.ExecRaw
+    sink_class: sql
+ignore:
+  - generated
+```
+
+Parsed strictly from repository root inside `os.OpenRoot` (`<= 256 KiB`, `KnownFields(true)`, symlink-refused).
 
 ## Security & Operational Guarantees
 
@@ -62,9 +103,10 @@ go install github.com/bonjoski/shadesmar/cmd/shadesmar@latest
 | :--- | :--- |
 | **Hot-Path Hop Tax** | `0.00ms` — runs strictly on demand with zero background daemon. |
 | **$N=8$ Concurrency** | Read-only repo analysis and `127.0.0.1:0` ephemeral ports allow concurrent worktrees without lock or port collisions. |
-| **Path & File Bounds** | `os.OpenRoot` confinement, symlink refusal, `2 MiB` max file size, `256 KiB` config cap, `2,000` nodes / `5,000` edges per slice. |
-| **Untrusted Repo Safety** | `GOPACKAGESDRIVER=off`, zero `go generate`/`go test` execution, `git -c core.fsmonitor=false -c core.hooksPath=/dev/null -c protocol.ext.allow=never`. |
-| **Loopback Pinning** | Web UI binds `127.0.0.1:0` with CSPRNG token + strict `Host` check; optional Ollama explainer rejects non-loopback `OLLAMA_HOST` (`exit 10`). |
+| **Path & Graph Bounds** | `os.OpenRoot` confinement, symlink refusal, `2 MiB` max file size, `256 KiB` config cap, `2,000` nodes / `5,000` edges per slice (`20,000` / `50,000` total). |
+| **Untrusted Repo Safety** | `GOPACKAGESDRIVER=off`, `CGO_ENABLED=0`, zero `go generate`/`go test` execution, `git -c core.fsmonitor=false -c core.hooksPath=/dev/null -c protocol.ext.allow=never` + driver neutralization. |
+| **Hardened Local Web UI** | Binds `127.0.0.1:0`, 256-bit CSPRNG token on `/api/*`, strict `Host`/`Origin`/`Sec-Fetch-Site` DNS-rebinding guard, strict CSP (`script-src 'self'`), and `textContent`-only DOM rendering. |
+| **Loopback-Pinned `--explain`** | Rejects non-loopback `OLLAMA_HOST` (`exit 10`), disables proxies/redirects, fences untrusted data in `<untrusted_artifact>`, and issues single-use HMAC tickets. |
 
 ## License
 

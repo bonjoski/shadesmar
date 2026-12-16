@@ -1,9 +1,18 @@
 # shadesmar (`bonjoski/shadesmar`)
 
-> Zero-CGo local CLI and embedded `127.0.0.1:0` interactive explorer mapping Go services, CLIs, and MCP servers into 4-layer feature slices (`surface -> middleware -> domain -> sink`) with a Security & Trust-Boundary lens (`bonjoski/shadesmar`, Apache-2.0, Go 1.27+).
+> Zero-CGo local CLI and hardened `127.0.0.1:0` interactive explorer mapping Go services, CLIs, and MCP servers into 4-layer feature slices (`surface -> middleware -> domain -> sink`) with Security & Trust-Boundary and PR Diff modes (Apache-2.0, Go 1.27+).
 
-- `shadesmar serve [--repo <dir>] [--diff <ref>] [--mode <architecture|security|diff>] [--explain]`: Launch the hardened `127.0.0.1:0` interactive 3-mode explorer.
-- `shadesmar diff [--repo <dir>] --base <ref> [--head <ref>] [--json] [--fail-on-unguarded]`: Headless feature and trust-boundary diff summary against `<ref>`.
-- `shadesmar export [--repo <dir>] [--json]`: Export canonical `ArchGraph` (`shadesmar.graph.v1`) JSON consumed by `coppermind` and `dustbringer`.
-- `shadesmar doctor [--json]`: Verify local Go toolchain, git availability, and fail-closed loopback `OLLAMA_HOST` configuration.
+## CLI Commands
+- `shadesmar serve [--repo <dir>] [--diff <ref>] [--mode <architecture|security|diff>] [--explain] [--explain-provider <auto|ollama|mcp>] [--ollama-model <name>]`: Launch the hardened `127.0.0.1:0` interactive 3-mode explorer.
+- `shadesmar diff [--repo <dir>] --base <ref> [--head <ref>] [--json] [--fail-on-unguarded]`: Headless feature and trust-boundary diff summary against `<ref>` (`exit 10` on regression).
+- `shadesmar export [--repo <dir>] [--json] [--compact]`: Export canonical `ArchGraph` (`shadesmar.graph.v1`) JSON consumed by `coppermind` and `dustbringer`.
+- `shadesmar explain [--repo <dir>] --node <id> [--provider <auto|ollama|mcp>] [--prepare] [--bundle <file>] [--submit <file|->] [--json]`: Synthesize a `<untrusted_artifact>`-fenced node explanation via loopback Ollama or zero-key MCP prepare/submit.
+- `shadesmar doctor [--json]`: Verify local Go toolchain, git availability, and fail-closed loopback `OLLAMA_HOST` pinning.
 - `shadesmar version`: Print the semantic version.
+
+## Docs & Config
+- [README.md](README.md): Quickstart, 4-layer architecture, 6 sink classes (`sql`, `exec`, `fs`, `ssrf`, `tls`, `secret`), and security guarantees.
+- [docs/use-cases/01-interactive-feature-and-security-explorer.md](docs/use-cases/01-interactive-feature-and-security-explorer.md): Interactive 3-mode UI, Reverse Blast Radius, and `.shadesmar.yaml`.
+- [docs/use-cases/02-pr-diff-and-trust-boundary-review.md](docs/use-cases/02-pr-diff-and-trust-boundary-review.md): Hardened PR diff & `--fail-on-unguarded` gating.
+- [docs/use-cases/03-coppermind-and-dustbringer-export.md](docs/use-cases/03-coppermind-and-dustbringer-export.md): Piping `shadesmar export --json` into `coppermind` and `dustbringer check --targets-from -`.
+- `.coppermind.yaml`: Hierarchical scope `bonjoski/shadesmar`.

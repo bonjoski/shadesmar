@@ -159,6 +159,12 @@ func collectGoFiles(ctx context.Context, root *os.Root, req extract.Request, cfg
 			return nil
 		}
 		if !strings.HasSuffix(d.Name(), ".go") {
+			if d.Name() == "go.mod" || d.Name() == "go.sum" {
+				info, err := root.Lstat(rel)
+				if err == nil && (info.Mode()&fs.ModeSymlink != 0 || !info.Mode().IsRegular()) {
+					return fmt.Errorf("refused non-regular or symlink %s", rel)
+				}
+			}
 			return nil
 		}
 		if isIgnoredPath(rel, cfg.Ignore) {
@@ -205,14 +211,14 @@ type parsedFile struct {
 }
 
 func buildSafeEnv() []string {
-	env := make([]string, 0, len(os.Environ())+3)
+	env := make([]string, 0, len(os.Environ())+4)
 	for _, kv := range os.Environ() {
-		if strings.HasPrefix(kv, "GOPACKAGESDRIVER=") || strings.HasPrefix(kv, "CGO_ENABLED=") || strings.HasPrefix(kv, "GOWORK=") {
+		if strings.HasPrefix(kv, "GOPACKAGESDRIVER=") || strings.HasPrefix(kv, "CGO_ENABLED=") || strings.HasPrefix(kv, "GOWORK=") || strings.HasPrefix(kv, "GOTOOLCHAIN=") {
 			continue
 		}
 		env = append(env, kv)
 	}
-	return append(env, "GOPACKAGESDRIVER=off", "CGO_ENABLED=0", "GOWORK=off")
+	return append(env, "GOPACKAGESDRIVER=off", "CGO_ENABLED=0", "GOWORK=off", "GOTOOLCHAIN=local")
 }
 
 func isWithinRoot(filename, rootDir, evalRoot string) bool {
