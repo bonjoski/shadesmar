@@ -989,19 +989,8 @@ func (gb *graphBuilder) inspectStmtForEntrypoints(pf *parsedFile, owner *ast.Fun
 					line := pf.fset.Position(arg.Pos()).Line
 					controls := classifyControl(mwName, gb.cfg)
 					mwID := gb.qualifyMiddlewareExprID(pf, arg, mwName)
-					mwNode := graph.Node{
-						ID:        mwID,
-						Layer:     graph.LayerMiddleware,
-						Kind:      "middleware",
-						Name:      mwName,
-						File:      pf.relPath,
-						StartLine: line,
-						EndLine:   line,
-						Controls:  controls,
-					}
-					gb.addNode(mwNode)
 					mwByRecv[recvKey] = append(mwByRecv[recvKey], middlewareRef{
-						id:       mwNode.ID,
+						id:       mwID,
 						name:     mwName,
 						file:     pf.relPath,
 						line:     line,
@@ -1142,19 +1131,8 @@ func (gb *graphBuilder) unwrapInlineMiddlewareChain(pf *parsedFile, ownerKey str
 		wLine := pf.fset.Position(wrapCall.Pos()).Line
 		controls := classifyControl(wrapName, gb.cfg)
 		mwID := gb.qualifyMiddlewareCallID(pf, wrapCall, wrapName)
-		mwNode := graph.Node{
-			ID:        mwID,
-			Layer:     graph.LayerMiddleware,
-			Kind:      "middleware",
-			Name:      wrapName,
-			File:      pf.relPath,
-			StartLine: wLine,
-			EndLine:   wLine,
-			Controls:  controls,
-		}
-		gb.addNode(mwNode)
 		chain = append(chain, middlewareRef{
-			id:       mwNode.ID,
+			id:       mwID,
 			name:     wrapName,
 			file:     pf.relPath,
 			line:     wLine,
@@ -1481,13 +1459,24 @@ func (gb *graphBuilder) connectChain(entryID, targetID string, mws []middlewareR
 	prevID := entryID
 	for _, mw := range mws {
 		acc = append(acc, mw.controls...)
+		scopedID := mw.id + "@" + entryID
+		gb.addNode(graph.Node{
+			ID:        scopedID,
+			Layer:     graph.LayerMiddleware,
+			Kind:      "middleware",
+			Name:      mw.name,
+			File:      mw.file,
+			StartLine: mw.line,
+			EndLine:   mw.line,
+			Controls:  mw.controls,
+		})
 		gb.addEdge(graph.Edge{
 			From:     prevID,
-			To:       mw.id,
+			To:       scopedID,
 			Kind:     graph.EdgeRoutesTo,
 			Controls: mw.controls,
 		})
-		prevID = mw.id
+		prevID = scopedID
 	}
 	acc = append(acc, targetControls...)
 	edgeKind := graph.EdgeRoutesTo

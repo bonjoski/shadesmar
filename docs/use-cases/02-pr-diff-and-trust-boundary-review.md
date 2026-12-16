@@ -4,9 +4,9 @@
 
 Line-by-line `git diff` reviews make it easy to miss architectural security regressions hidden across helper calls:
 
-- A refactor removes a `RequireJWT` middleware wrapper on a router group, leaving a downstream `os/exec.Command` route unauthenticated.
-- A new HTTP/MCP handler introduces a reachable SQL, SSRF, or filesystem sink with zero guards.
-- A `tls.Config` change sets `InsecureSkipVerify: true`.
+- A refactor removes a `RequireJWT` middleware wrapper on a router group or outer `http.Server{Handler: mw(mux)}` wrapper, leaving a downstream `os/exec.Command` route unauthenticated.
+- A new HTTP/gRPC or JSON-RPC MCP handler (`network_http`, `network_grpc`, `mcp_tool`) introduces a reachable SQL, SSRF, or filesystem sink with zero guards while local CLI helpers (`local_cli`) obscure signal in large PRs.
+- A `tls.Config` change sets `InsecureSkipVerify: true` even alongside `MinVersion: tls.VersionTLS13` (failing closed as `weakened_tls` and stripping `tls_strict`).
 
 `shadesmar diff --base <ref>` compares base and head Go architecture graphs safely—without executing untrusted `.git/hooks`, `core.fsmonitor`, or diff/filter drivers—and reports added/modified/removed nodes, edges, and prioritized trust-boundary findings.
 
@@ -56,12 +56,25 @@ Compare two committed refs instead of the working tree:
 shadesmar diff --base main --head feat/auth-refactor
 ```
 
-### Step 2: Gate Local Checks or CI with `--fail-on-unguarded`
+### Step 2: Gate Local Checks or CI with `--fail-on-unguarded` & `--trust-tier`
 
-Fail closed with exit code `10` (`ERR_TRUST_BOUNDARY_REGRESSION`) whenever the diff introduces new unguarded paths to privileged sinks or strips existing security controls:
+Fail closed with exit code `10` (`ERR_TRUST_BOUNDARY_REGRESSION`) whenever the diff introduces new unguarded paths to privileged sinks or strips existing security controls. Combine with `--trust-tier <all|network|mcp|cli>` to isolate high-exposure `network_http`/`network_grpc` and `mcp_tool` surfaces from expected `local_cli` changes:
 
 ```bash
+# Gate all surface tiers
 shadesmar diff --base main --fail-on-unguarded
+
+# Gate only network_http and network_grpc entrypoints (ignore expected local_cli file/env ops)
+shadesmar diff --base main --trust-tier network --fail-on-unguarded
+
+# Gate zero-dep or SDK MCP tool servers separately
+shadesmar diff --base main --trust-tier mcp --fail-on-unguarded
+
+# Audit local_cli surface changes in JSON without failing network gates
+shadesmar diff --base main --trust-tier cli --json
+
+# Inspect all diff flags cleanly (exits 0)
+shadesmar diff --help
 ```
 
 ### Step 3: Emit Structured `DeltaGraph` JSON for Automation
@@ -116,4 +129,5 @@ Exit code is `10`. When no new unguarded paths or removed controls exist, exit c
 | :--- | :--- | :--- |
 | `[ERR_INVALID_GIT_REF]` (`exit 2`) | `--base` or `--head` contains `..`, `@{`, whitespace, or starts with `-`/`.` | Pass a single branch, tag, or commit SHA (e.g., `--base main` or `--base HEAD~1`). |
 | `[ERR_DIFF_FAILED]` (`exit 10`) | Not inside a git repo, missing base ref, or `core.worktree` points outside repo | Verify `git rev-parse --verify main^{commit}` works and `--repo` points to a valid checkout/worktree. |
-| `[ERR_TRUST_BOUNDARY_REGRESSION]` (`exit 10`) | Intentional when `--fail-on-unguarded` catches new unguarded sinks or removed controls | Add appropriate auth/validation/`os.OpenRoot`/`tls.Config` guards, or inspect with `shadesmar serve --diff main --mode diff`. |
+| `[ERR_INVALID_TRUST_TIER]` (`exit 2`) | `--trust-tier` passed an unsupported tier name | Pass one of `all`, `network`, `mcp`, or `cli`. |
+| `[ERR_TRUST_BOUNDARY_REGRESSION]` (`exit 10`) | Intentional when `--fail-on-unguarded` catches new unguarded sinks or removed controls | Add appropriate auth/validation/`os.OpenRoot`/`tls.Config` guards, scope CI checks with `--trust-tier`, or inspect with `shadesmar serve --diff main --mode diff`. |

@@ -283,66 +283,137 @@ func matchNodes(base, head *graph.ArchGraph) (baseToHead, headToBase map[string]
 		callerMismatch int
 		dist           int
 	}
+	matchKeys := func(keys []nodeStructKey, requireCallerMatch bool) int {
+		matchedCount := 0
+		for _, k := range keys {
+			bList := unmatchedBase[k]
+			hList := unmatchedHead[k]
+			if len(hList) == 0 {
+				continue
+			}
+			pairs := make([]pairScore, 0, len(bList)*len(hList))
+			for _, bn := range bList {
+				if _, usedB := baseToHead[bn.ID]; usedB {
+					continue
+				}
+				for _, hn := range hList {
+					if _, usedH := headToBase[hn.ID]; usedH {
+						continue
+					}
+					if !compatibleScopedMiddleware(bn, hn, baseByID, headByID, baseToHead, headToBase) {
+						continue
+					}
+					mismatch := 1
+					if sharesMatchedCaller(baseIncoming[bn.ID], headIncoming[hn.ID], baseToHead) {
+						mismatch = 0
+					}
+					if requireCallerMatch && mismatch != 0 {
+						continue
+					}
+					pairs = append(pairs, pairScore{
+						baseID:         bn.ID,
+						headID:         hn.ID,
+						callerMismatch: mismatch,
+						dist:           absInt(hn.StartLine - bn.StartLine),
+					})
+				}
+			}
+			slices.SortFunc(pairs, func(a, b pairScore) int {
+				if a.callerMismatch != b.callerMismatch {
+					if a.callerMismatch < b.callerMismatch {
+						return -1
+					}
+					return 1
+				}
+				if a.dist != b.dist {
+					if a.dist < b.dist {
+						return -1
+					}
+					return 1
+				}
+				if a.baseID != b.baseID {
+					if a.baseID < b.baseID {
+						return -1
+					}
+					return 1
+				}
+				if a.headID < b.headID {
+					return -1
+				}
+				if a.headID > b.headID {
+					return 1
+				}
+				return 0
+			})
+			for _, p := range pairs {
+				if _, usedB := baseToHead[p.baseID]; usedB {
+					continue
+				}
+				if _, usedH := headToBase[p.headID]; usedH {
+					continue
+				}
+				baseToHead[p.baseID] = p.headID
+				headToBase[p.headID] = p.baseID
+				matchedCount++
+			}
+		}
+		return matchedCount
+	}
+
+	keysByOrder := make(map[int][]nodeStructKey)
+	var orders []int
 	for _, k := range sortedKeys {
-		bList := unmatchedBase[k]
-		hList := unmatchedHead[k]
-		if len(hList) == 0 {
-			continue
+		ord := layerMatchOrder(k.layer)
+		if _, seen := keysByOrder[ord]; !seen {
+			orders = append(orders, ord)
 		}
-		pairs := make([]pairScore, 0, len(bList)*len(hList))
-		for _, bn := range bList {
-			for _, hn := range hList {
-				mismatch := 1
-				if sharesMatchedCaller(baseIncoming[bn.ID], headIncoming[hn.ID], baseToHead) {
-					mismatch = 0
-				}
-				pairs = append(pairs, pairScore{
-					baseID:         bn.ID,
-					headID:         hn.ID,
-					callerMismatch: mismatch,
-					dist:           absInt(hn.StartLine - bn.StartLine),
-				})
+		keysByOrder[ord] = append(keysByOrder[ord], k)
+	}
+	slices.Sort(orders)
+	for _, ord := range orders {
+		keys := keysByOrder[ord]
+		if ord > 0 {
+			for matchKeys(keys, true) > 0 {
 			}
 		}
-		slices.SortFunc(pairs, func(a, b pairScore) int {
-			if a.callerMismatch != b.callerMismatch {
-				if a.callerMismatch < b.callerMismatch {
-					return -1
-				}
-				return 1
-			}
-			if a.dist != b.dist {
-				if a.dist < b.dist {
-					return -1
-				}
-				return 1
-			}
-			if a.baseID != b.baseID {
-				if a.baseID < b.baseID {
-					return -1
-				}
-				return 1
-			}
-			if a.headID < b.headID {
-				return -1
-			}
-			if a.headID > b.headID {
-				return 1
-			}
-			return 0
-		})
-		for _, p := range pairs {
-			if _, usedB := baseToHead[p.baseID]; usedB {
-				continue
-			}
-			if _, usedH := headToBase[p.headID]; usedH {
-				continue
-			}
-			baseToHead[p.baseID] = p.headID
-			headToBase[p.headID] = p.baseID
-		}
+		matchKeys(keys, false)
 	}
 	return baseToHead, headToBase, baseByID, headByID
+}
+
+func middlewareEntrypointScope(id string) (string, bool) {
+	if !strings.HasPrefix(id, "middleware:") {
+		return "", false
+	}
+	_, scope, ok := strings.Cut(id, "@surface:")
+	if !ok || scope == "" {
+		return "", false
+	}
+	return "surface:" + scope, true
+}
+
+func compatibleScopedMiddleware(bn, hn graph.Node, baseByID, headByID map[string]graph.Node, baseToHead, headToBase map[string]string) bool {
+	if bn.Layer != graph.LayerMiddleware || hn.Layer != graph.LayerMiddleware {
+		return true
+	}
+	bScope, bOK := middlewareEntrypointScope(bn.ID)
+	hScope, hOK := middlewareEntrypointScope(hn.ID)
+	if !bOK || !hOK {
+		return true
+	}
+	if _, hasB := baseByID[bScope]; hasB {
+		mappedHead, matched := baseToHead[bScope]
+		if !matched || mappedHead != hScope {
+			return false
+		}
+	}
+	if _, hasH := headByID[hScope]; hasH {
+		mappedBase, matched := headToBase[hScope]
+		if !matched || mappedBase != bScope {
+			return false
+		}
+	}
+	return true
 }
 
 func hasLineSuffixedID(n graph.Node) bool {

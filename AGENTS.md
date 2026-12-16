@@ -14,8 +14,8 @@
 ## CLI Commands
 
 - `serve`: Launch hardened `127.0.0.1:0` interactive 3-mode explorer (`--diff`, `--mode`, `--explain`).
-- `diff`: Headless feature & trust-boundary diff summary (`--base`, `--head`, `--json`, `--fail-on-unguarded`).
-- `export`: Emit canonical `shadesmar.graph.v1` JSON (`--json`, `--compact`).
+- `diff`: Headless feature & trust-boundary diff summary (`--base`, `--head`, `--trust-tier`, `--json`, `--fail-on-unguarded`).
+- `export`: Emit canonical `shadesmar.graph.v1` JSON (`--trust-tier`, `--json`, `--compact`).
 - `explain`: Synthesize `<untrusted_artifact>`-fenced node summary via loopback Ollama or zero-key MCP (`--node`, `--prepare`, `--bundle`, `--submit`).
 - `doctor`: Verify Go toolchain, git availability, and loopback `OLLAMA_HOST` pinning.
 

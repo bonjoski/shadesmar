@@ -15,7 +15,7 @@
 
 ## Overview & Architecture
 
-**Shadesmar** maps Go codebases (`net/http`, `chi`, `gin`, `echo`, `grpc`, `cobra`/`flag` CLIs, and MCP tool servers) into clickable **4-layer vertical feature slices** (`surface → middleware → domain → sink`) with a first-class **Security & Trust-Boundary Lens**, **Reverse Blast-Radius Lookup**, hardened **PR Diff Overlays**, optional loopback **Node Explanations**, and deterministic JSON export for [`coppermind`](https://github.com/bonjoski/coppermind) and [`dustbringer`](https://github.com/bonjoski/dustbringer).
+**Shadesmar** maps Go codebases (`net/http`, `chi`, `gin`, `echo`, outer `http.Server{Handler: mw(mux)}` chains, `grpc`, `cobra`/`flag`/`switch os.Args` CLIs, and SDK or zero-dep JSON-RPC `tools/call` MCP servers) into clickable **4-layer vertical feature slices** (`surface → middleware → domain → sink`) tagged by **Surface Trust Boundary** (`network_http`, `network_grpc`, `mcp_tool`, `local_cli`) with a first-class **Security & Trust-Boundary Lens**, **Reverse Blast-Radius Lookup**, hardened **PR Diff Overlays**, optional loopback **Node Explanations**, and deterministic JSON export for [`coppermind`](https://github.com/bonjoski/coppermind) and [`dustbringer`](https://github.com/bonjoski/dustbringer).
 
 ```mermaid
 flowchart LR
@@ -31,15 +31,15 @@ flowchart LR
 
 | Layer | What Shadesmar Maps |
 | :--- | :--- |
-| **`1. surface`** | HTTP/gRPC routes (`net/http`, `chi`, `gin`, `echo`, `Register*Server`), Cobra/`flag` CLI subcommands, and MCP tools (`AddTool`/`RegisterTool`/`NewTool`). |
-| **`2. middleware`** | Router-group `Use` chains, handler wrappers, and custom rules producing `auth_jwt`, `auth_rbac`, `input_validation`, `rate_limit`, `open_root`, and `tls_strict` badges. |
+| **`1. surface`** | HTTP/gRPC routes (`net/http`, `chi`, `gin`, `echo`, `Register*Server`), Cobra/`flag`/`switch os.Args` CLI subcommands (depth `<= 4`), and MCP tools (`AddTool`/`RegisterTool`/`NewTool` or JSON-RPC `tools/call` switch/map dispatchers), tagged with `trust_boundary` (`network_http`, `network_grpc`, `mcp_tool`, `local_cli`). |
+| **`2. middleware`** | Router-group `Use` chains, inline & outer `http.Server.Handler` / `ListenAndServe` wrapper chains (depth `<= 8`), `os.OpenRoot` confinement, fail-closed `tls.Config` checks, and idiomatic guards (`authorize*`, `checkBearerAuth`, `securityMiddleware`, `isSafe*`, `verify*`, `shouldBlock`) producing `auth_jwt`, `auth_rbac`, `input_validation`, `rate_limit`, `open_root`, and `tls_strict` badges. |
 | **`3. domain`** | Intra-repo functions/methods traced along call paths with stdlib formatting/logging noise pruned to keep slices focused (10–30 nodes). |
-| **`4. sink`** | All 6 privileged sink classes: **`sql`** (`database/sql`, `pgx`, `gorm`, `redis`), **`exec`** (`os/exec`, `syscall.Exec`), **`fs`** (`os.*`, `os.OpenRoot`), **`ssrf`** (`net/http`, `net.Dial`), **`tls`** (`crypto/tls`), and **`secret`** (`os.Getenv`/`LookupEnv`). |
+| **`4. sink`** | All 6 privileged sink classes: **`sql`** (`database/sql`, `pgx`, `gorm`, `redis`), **`exec`** (`os/exec` with `missing_context` flag on `Command`, `syscall.Exec`), **`fs`** (`os.*`, confinement-tagged `*os.Root`), **`ssrf`** (receiver-aware `net/http` excluding header/query getters, `net.Dial` with `missing_timeout`/`missing_context`), **`tls`** (`crypto/tls`, stripping `tls_strict` when `InsecureSkipVerify: true`), and **`secret`** (`os.Getenv`/`LookupEnv`). |
 
 Switch instantaneously between **three equal top-bar UI modes** in `shadesmar serve`:
 - **Architecture:** Explore clean feature slices from entrypoint to sink.
-- **Security & Trust Boundaries:** Sort unguarded slices first, highlight unguarded `Untrusted → Sink` paths in red dashed edges, and click any sink for **Reverse Blast Radius**.
-- **PR Diff (`--diff main`):** Overlay added, modified, and removed nodes/edges alongside `new_unguarded_path` and `removed_control` trust findings.
+- **Security & Trust Boundaries:** Filter and group slices by trust tier (`All Tiers | Network | MCP | CLI`), sort unguarded `network_http`/`network_grpc`/`mcp_tool` exposures above `local_cli`, highlight unguarded `Untrusted → Sink` paths in red dashed edges, surface `missing_context`/`missing_timeout`/`insecure_skip_verify` badges, and click any sink for **Reverse Blast Radius**.
+- **PR Diff (`--diff main`):** Overlay added, modified, and removed nodes/edges alongside `new_unguarded_path`, `removed_control`, and `weakened_tls` trust findings.
 
 ## Install
 
@@ -68,18 +68,20 @@ See the full walkthroughs in **[docs/use-cases/](docs/use-cases/README.md)**:
    ```bash
    shadesmar serve --mode security --diff main --explain
    ```
-3. **Gate a branch/PR on unguarded paths or removed security controls (`exit 10` on regression):**
+3. **Gate a branch/PR on unguarded paths or removed security controls (`exit 10` on regression; optionally scope with `--trust-tier`):**
    ```bash
    shadesmar diff --base main --fail-on-unguarded
+   shadesmar diff --base main --trust-tier network --fail-on-unguarded
    ```
-4. **Export canonical `shadesmar.graph.v1` JSON to `coppermind` and `dustbringer`:**
+4. **Export canonical `shadesmar.graph.v1` JSON (filtered or full) to `coppermind` and `dustbringer`:**
    ```bash
    shadesmar export --repo . --compact --json | coppermind remember --category architecture --scope bonjoski/<repo> -
-   shadesmar export --repo . --json | dustbringer check --targets-from -
+   shadesmar export --repo . --trust-tier mcp --json | dustbringer check --targets-from -
    ```
-5. **Explain a specific sink node locally (loopback Ollama or zero-key MCP prepare/submit):**
+5. **Explain a specific sink node locally (loopback Ollama or zero-key MCP prepare/submit) or inspect any subcommand's flags (`-h` / `--help` exits `0`):**
    ```bash
    shadesmar explain --repo . --node "sink:exec:os/exec.Command:main.go:14" --prepare --json
+   shadesmar diff --help
    ```
 
 ### Optional `.shadesmar.yaml` Rules
@@ -104,7 +106,7 @@ Parsed strictly from repository root inside `os.OpenRoot` (`<= 256 KiB`, `KnownF
 | **Hot-Path Hop Tax** | `0.00ms` — runs strictly on demand with zero background daemon. |
 | **$N=8$ Concurrency** | Read-only repo analysis and `127.0.0.1:0` ephemeral ports allow concurrent worktrees without lock or port collisions. |
 | **Path & Graph Bounds** | `os.OpenRoot` confinement, symlink refusal, `2 MiB` max file size, `256 KiB` config cap, `2,000` nodes / `5,000` edges per slice (`20,000` / `50,000` total). |
-| **Untrusted Repo Safety** | `GOPACKAGESDRIVER=off`, `CGO_ENABLED=0`, zero `go generate`/`go test` execution, `git -c core.fsmonitor=false -c core.hooksPath=/dev/null -c protocol.ext.allow=never` + driver neutralization. |
+| **Untrusted Repo Safety** | `GOPACKAGESDRIVER=off`, `CGO_ENABLED=0`, `GOTOOLCHAIN=local`, zero `go generate`/`go test` execution, bounded AST-only `cgo_degraded:<pkg>` fallback for CGo packages (plus `no_go_packages` diagnostics on non-Go repos), and `git -c core.fsmonitor=false -c core.hooksPath=/dev/null -c protocol.ext.allow=never` + driver neutralization. |
 | **Hardened Local Web UI** | Binds `127.0.0.1:0`, 256-bit CSPRNG token on `/api/*`, strict `Host`/`Origin`/`Sec-Fetch-Site` DNS-rebinding guard, strict CSP (`script-src 'self'`), and `textContent`-only DOM rendering. |
 | **Loopback-Pinned `--explain`** | Rejects non-loopback `OLLAMA_HOST` (`exit 10`), disables proxies/redirects, fences untrusted data in `<untrusted_artifact>`, and issues single-use HMAC tickets. |
 

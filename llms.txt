@@ -1,18 +1,18 @@
 # shadesmar (`bonjoski/shadesmar`)
 
-> Zero-CGo local CLI and hardened `127.0.0.1:0` interactive explorer mapping Go services, CLIs, and MCP servers into 4-layer feature slices (`surface -> middleware -> domain -> sink`) with Security & Trust-Boundary and PR Diff modes (Apache-2.0, Go 1.27+).
+> Zero-CGo local CLI and hardened `127.0.0.1:0` explorer mapping Go services (including outer `http.Server.Handler` middleware), `cobra`/`flag`/`switch os.Args` CLIs, and SDK/JSON-RPC `tools/call` MCP servers into 4-layer feature slices (`surface -> middleware -> domain -> sink`) tagged by trust boundary (`network_http`, `network_grpc`, `mcp_tool`, `local_cli`) (Apache-2.0, Go 1.27+).
 
 ## CLI Commands
-- `shadesmar serve [--repo <dir>] [--diff <ref>] [--mode <architecture|security|diff>] [--explain] [--explain-provider <auto|ollama|mcp>] [--ollama-model <name>]`: Launch the hardened `127.0.0.1:0` interactive 3-mode explorer.
-- `shadesmar diff [--repo <dir>] --base <ref> [--head <ref>] [--json] [--fail-on-unguarded]`: Headless feature and trust-boundary diff summary against `<ref>` (`exit 10` on regression).
-- `shadesmar export [--repo <dir>] [--json] [--compact]`: Export canonical `ArchGraph` (`shadesmar.graph.v1`) JSON consumed by `coppermind` and `dustbringer`.
-- `shadesmar explain [--repo <dir>] --node <id> [--provider <auto|ollama|mcp>] [--prepare] [--bundle <file>] [--submit <file|->] [--json]`: Synthesize a `<untrusted_artifact>`-fenced node explanation via loopback Ollama or zero-key MCP prepare/submit.
-- `shadesmar doctor [--json]`: Verify local Go toolchain, git availability, and fail-closed loopback `OLLAMA_HOST` pinning.
-- `shadesmar version`: Print the semantic version.
+- `shadesmar serve [--repo <dir>] [--diff <ref>] [--mode <architecture|security|diff>] [--explain] [--explain-provider <auto|ollama|mcp>] [--ollama-model <name>]`: Launch the hardened `127.0.0.1:0` 3-mode explorer with trust-tier UI filtering/grouping.
+- `shadesmar diff [--repo <dir>] --base <ref> [--head <ref>] [--trust-tier <all|network|mcp|cli>] [--json] [--fail-on-unguarded]`: Headless trust-boundary diff against `<ref>` (`exit 10` on regression).
+- `shadesmar export [--repo <dir>] [--trust-tier <all|network|mcp|cli>] [--json] [--compact]`: Export canonical `ArchGraph` (`shadesmar.graph.v1`) JSON with `cgo_degraded` / `no_go_packages` warnings.
+- `shadesmar explain [--repo <dir>] --node <id> [--provider <auto|ollama|mcp>] [--prepare] [--bundle <file>] [--submit <file|->] [--json]`: Loopback Ollama or zero-key `<untrusted_artifact>`-fenced MCP explanation.
+- `shadesmar doctor [--json]`: Verify Go toolchain, git safety, and loopback `OLLAMA_HOST` pinning.
+- `shadesmar version` | `shadesmar <subcmd> -h|--help`: Print version or subcommand usage (`exit 0`).
 
 ## Docs & Config
-- [README.md](README.md): Quickstart, 4-layer architecture, 6 sink classes (`sql`, `exec`, `fs`, `ssrf`, `tls`, `secret`), and security guarantees.
-- [docs/use-cases/01-interactive-feature-and-security-explorer.md](docs/use-cases/01-interactive-feature-and-security-explorer.md): Interactive 3-mode UI, Reverse Blast Radius, and `.shadesmar.yaml`.
-- [docs/use-cases/02-pr-diff-and-trust-boundary-review.md](docs/use-cases/02-pr-diff-and-trust-boundary-review.md): Hardened PR diff & `--fail-on-unguarded` gating.
-- [docs/use-cases/03-coppermind-and-dustbringer-export.md](docs/use-cases/03-coppermind-and-dustbringer-export.md): Piping `shadesmar export --json` into `coppermind` and `dustbringer check --targets-from -`.
+- [README.md](README.md): Quickstart, 4-layer architecture, 6 sink classes (`sql`, `exec`, `fs`, `ssrf`, `tls`, `secret`), `open_root`/`tls_strict`, and invariants.
+- [docs/use-cases/01-interactive-feature-and-security-explorer.md](docs/use-cases/01-interactive-feature-and-security-explorer.md): 3-mode UI, trust-tier triage, Reverse Blast Radius, and `.shadesmar.yaml`.
+- [docs/use-cases/02-pr-diff-and-trust-boundary-review.md](docs/use-cases/02-pr-diff-and-trust-boundary-review.md): Hardened PR diff & `--trust-tier` / `--fail-on-unguarded` gating.
+- [docs/use-cases/03-coppermind-and-dustbringer-export.md](docs/use-cases/03-coppermind-and-dustbringer-export.md): Piping `shadesmar export --json` into `coppermind` and `dustbringer`.
 - `.coppermind.yaml`: Hierarchical scope `bonjoski/shadesmar`.

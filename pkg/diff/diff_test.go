@@ -596,3 +596,133 @@ func TestDeltaGraphFilterByTrustTier(t *testing.T) {
 			cliDelta.Summary, cliDelta.Findings)
 	}
 }
+
+func TestCompareGraphsScopedMiddlewareLineShiftAndAntiSteal(t *testing.T) {
+	// 1. Multi-middleware line shift across two routes sharing the same middleware names
+	// must produce zero node/edge churn or trust findings.
+	base := &graph.ArchGraph{
+		Nodes: []graph.Node{
+			{ID: "surface:http:GET /a:main.go:10", Layer: graph.LayerSurface, Kind: "http_route", Name: "GET /a", File: "main.go", StartLine: 10},
+			{ID: "surface:http:GET /b:main.go:20", Layer: graph.LayerSurface, Kind: "http_route", Name: "GET /b", File: "main.go", StartLine: 20},
+			{ID: "middleware:RequireJWT@surface:http:GET /a:main.go:10", Layer: graph.LayerMiddleware, Kind: "middleware", Name: "RequireJWT", File: "main.go", StartLine: 5, Controls: []string{"auth_jwt"}},
+			{ID: "middleware:AuditMW@surface:http:GET /a:main.go:10", Layer: graph.LayerMiddleware, Kind: "middleware", Name: "AuditMW", File: "main.go", StartLine: 5},
+			{ID: "middleware:RequireJWT@surface:http:GET /b:main.go:20", Layer: graph.LayerMiddleware, Kind: "middleware", Name: "RequireJWT", File: "main.go", StartLine: 5, Controls: []string{"auth_jwt"}},
+			{ID: "middleware:AuditMW@surface:http:GET /b:main.go:20", Layer: graph.LayerMiddleware, Kind: "middleware", Name: "AuditMW", File: "main.go", StartLine: 5},
+			{ID: "domain:handleA", Layer: graph.LayerDomain, Kind: "func", Name: "handleA", File: "main.go", StartLine: 30},
+			{ID: "domain:handleB", Layer: graph.LayerDomain, Kind: "func", Name: "handleB", File: "main.go", StartLine: 35},
+		},
+		Edges: []graph.Edge{
+			{From: "surface:http:GET /a:main.go:10", To: "middleware:RequireJWT@surface:http:GET /a:main.go:10", Kind: graph.EdgeRoutesTo, Controls: []string{"auth_jwt"}},
+			{From: "middleware:RequireJWT@surface:http:GET /a:main.go:10", To: "middleware:AuditMW@surface:http:GET /a:main.go:10", Kind: graph.EdgeRoutesTo, Controls: []string{"auth_jwt"}},
+			{From: "middleware:AuditMW@surface:http:GET /a:main.go:10", To: "domain:handleA", Kind: graph.EdgeGuards, Controls: []string{"auth_jwt"}},
+			{From: "surface:http:GET /b:main.go:20", To: "middleware:RequireJWT@surface:http:GET /b:main.go:20", Kind: graph.EdgeRoutesTo, Controls: []string{"auth_jwt"}},
+			{From: "middleware:RequireJWT@surface:http:GET /b:main.go:20", To: "middleware:AuditMW@surface:http:GET /b:main.go:20", Kind: graph.EdgeRoutesTo, Controls: []string{"auth_jwt"}},
+			{From: "middleware:AuditMW@surface:http:GET /b:main.go:20", To: "domain:handleB", Kind: graph.EdgeGuards, Controls: []string{"auth_jwt"}},
+		},
+	}
+
+	headShifted := &graph.ArchGraph{
+		Nodes: []graph.Node{
+			{ID: "surface:http:GET /a:main.go:15", Layer: graph.LayerSurface, Kind: "http_route", Name: "GET /a", File: "main.go", StartLine: 15},
+			{ID: "surface:http:GET /b:main.go:25", Layer: graph.LayerSurface, Kind: "http_route", Name: "GET /b", File: "main.go", StartLine: 25},
+			{ID: "middleware:RequireJWT@surface:http:GET /a:main.go:15", Layer: graph.LayerMiddleware, Kind: "middleware", Name: "RequireJWT", File: "main.go", StartLine: 10, Controls: []string{"auth_jwt"}},
+			{ID: "middleware:AuditMW@surface:http:GET /a:main.go:15", Layer: graph.LayerMiddleware, Kind: "middleware", Name: "AuditMW", File: "main.go", StartLine: 10},
+			{ID: "middleware:RequireJWT@surface:http:GET /b:main.go:25", Layer: graph.LayerMiddleware, Kind: "middleware", Name: "RequireJWT", File: "main.go", StartLine: 10, Controls: []string{"auth_jwt"}},
+			{ID: "middleware:AuditMW@surface:http:GET /b:main.go:25", Layer: graph.LayerMiddleware, Kind: "middleware", Name: "AuditMW", File: "main.go", StartLine: 10},
+			{ID: "domain:handleA", Layer: graph.LayerDomain, Kind: "func", Name: "handleA", File: "main.go", StartLine: 35},
+			{ID: "domain:handleB", Layer: graph.LayerDomain, Kind: "func", Name: "handleB", File: "main.go", StartLine: 40},
+		},
+		Edges: []graph.Edge{
+			{From: "surface:http:GET /a:main.go:15", To: "middleware:RequireJWT@surface:http:GET /a:main.go:15", Kind: graph.EdgeRoutesTo, Controls: []string{"auth_jwt"}},
+			{From: "middleware:RequireJWT@surface:http:GET /a:main.go:15", To: "middleware:AuditMW@surface:http:GET /a:main.go:15", Kind: graph.EdgeRoutesTo, Controls: []string{"auth_jwt"}},
+			{From: "middleware:AuditMW@surface:http:GET /a:main.go:15", To: "domain:handleA", Kind: graph.EdgeGuards, Controls: []string{"auth_jwt"}},
+			{From: "surface:http:GET /b:main.go:25", To: "middleware:RequireJWT@surface:http:GET /b:main.go:25", Kind: graph.EdgeRoutesTo, Controls: []string{"auth_jwt"}},
+			{From: "middleware:RequireJWT@surface:http:GET /b:main.go:25", To: "middleware:AuditMW@surface:http:GET /b:main.go:25", Kind: graph.EdgeRoutesTo, Controls: []string{"auth_jwt"}},
+			{From: "middleware:AuditMW@surface:http:GET /b:main.go:25", To: "domain:handleB", Kind: graph.EdgeGuards, Controls: []string{"auth_jwt"}},
+		},
+	}
+
+	shiftDelta, err := CompareGraphs(base, headShifted, nil)
+	if err != nil {
+		t.Fatalf("CompareGraphs(shifted): %v", err)
+	}
+	if shiftDelta.Summary.AddedNodes != 0 || shiftDelta.Summary.RemovedNodes != 0 ||
+		shiftDelta.Summary.AddedEdges != 0 || shiftDelta.Summary.RemovedEdges != 0 || len(shiftDelta.Findings) != 0 {
+		t.Fatalf("expected zero churn on shifted scoped middleware chains, got summary=%#v findings=%#v",
+			shiftDelta.Summary, shiftDelta.Findings)
+	}
+
+	// 2. Removing RequireJWT from GET /a while adding GET /c with RequireJWT must NOT steal
+	// GET /c's middleware to mask GET /a's removed control.
+	headRemovedAAddedC := &graph.ArchGraph{
+		Nodes: []graph.Node{
+			{ID: "surface:http:GET /a:main.go:10", Layer: graph.LayerSurface, Kind: "http_route", Name: "GET /a", File: "main.go", StartLine: 10},
+			{ID: "surface:http:GET /b:main.go:20", Layer: graph.LayerSurface, Kind: "http_route", Name: "GET /b", File: "main.go", StartLine: 20},
+			{ID: "surface:http:GET /c:main.go:25", Layer: graph.LayerSurface, Kind: "http_route", Name: "GET /c", File: "main.go", StartLine: 25},
+			{ID: "middleware:RequireJWT@surface:http:GET /b:main.go:20", Layer: graph.LayerMiddleware, Kind: "middleware", Name: "RequireJWT", File: "main.go", StartLine: 5, Controls: []string{"auth_jwt"}},
+			{ID: "middleware:AuditMW@surface:http:GET /b:main.go:20", Layer: graph.LayerMiddleware, Kind: "middleware", Name: "AuditMW", File: "main.go", StartLine: 5},
+			{ID: "middleware:RequireJWT@surface:http:GET /c:main.go:25", Layer: graph.LayerMiddleware, Kind: "middleware", Name: "RequireJWT", File: "main.go", StartLine: 25, Controls: []string{"auth_jwt"}},
+			{ID: "domain:handleA", Layer: graph.LayerDomain, Kind: "func", Name: "handleA", File: "main.go", StartLine: 30},
+			{ID: "domain:handleB", Layer: graph.LayerDomain, Kind: "func", Name: "handleB", File: "main.go", StartLine: 35},
+			{ID: "sink:exec:cmd:main.go:31", Layer: graph.LayerSink, Kind: "sink", SinkClass: graph.SinkExec, Name: "os/exec.Command", File: "main.go", StartLine: 31},
+		},
+		Edges: []graph.Edge{
+			{From: "surface:http:GET /a:main.go:10", To: "domain:handleA", Kind: graph.EdgeRoutesTo},
+			{From: "domain:handleA", To: "sink:exec:cmd:main.go:31", Kind: graph.EdgeReadsWrites, UnguardedRisk: true},
+			{From: "surface:http:GET /b:main.go:20", To: "middleware:RequireJWT@surface:http:GET /b:main.go:20", Kind: graph.EdgeRoutesTo, Controls: []string{"auth_jwt"}},
+			{From: "middleware:RequireJWT@surface:http:GET /b:main.go:20", To: "middleware:AuditMW@surface:http:GET /b:main.go:20", Kind: graph.EdgeRoutesTo, Controls: []string{"auth_jwt"}},
+			{From: "middleware:AuditMW@surface:http:GET /b:main.go:20", To: "domain:handleB", Kind: graph.EdgeGuards, Controls: []string{"auth_jwt"}},
+			{From: "surface:http:GET /c:main.go:25", To: "middleware:RequireJWT@surface:http:GET /c:main.go:25", Kind: graph.EdgeRoutesTo, Controls: []string{"auth_jwt"}},
+			{From: "middleware:RequireJWT@surface:http:GET /c:main.go:25", To: "domain:handleB", Kind: graph.EdgeGuards, Controls: []string{"auth_jwt"}},
+		},
+	}
+
+	stealDelta, err := CompareGraphs(base, headRemovedAAddedC, nil)
+	if err != nil {
+		t.Fatalf("CompareGraphs(anti-steal): %v", err)
+	}
+	if stealDelta.Summary.RemovedControlsCount < 1 || stealDelta.Summary.NewUnguardedPaths < 1 {
+		t.Fatalf("expected RemovedControlsCount >= 1 and NewUnguardedPaths >= 1, got summary=%#v findings=%#v",
+			stealDelta.Summary, stealDelta.Findings)
+	}
+
+	// 3. Deleting GET /a while adding brand-new POST /d with RequireJWT must NOT match
+	// RequireJWT@/a to RequireJWT@/d (GET /a's guard must remain RemovedNodes).
+	headDeletedAAddedD := &graph.ArchGraph{
+		Nodes: []graph.Node{
+			{ID: "surface:http:GET /b:main.go:20", Layer: graph.LayerSurface, Kind: "http_route", Name: "GET /b", File: "main.go", StartLine: 20},
+			{ID: "surface:http:POST /d:main.go:28", Layer: graph.LayerSurface, Kind: "http_route", Name: "POST /d", File: "main.go", StartLine: 28},
+			{ID: "middleware:RequireJWT@surface:http:GET /b:main.go:20", Layer: graph.LayerMiddleware, Kind: "middleware", Name: "RequireJWT", File: "main.go", StartLine: 5, Controls: []string{"auth_jwt"}},
+			{ID: "middleware:AuditMW@surface:http:GET /b:main.go:20", Layer: graph.LayerMiddleware, Kind: "middleware", Name: "AuditMW", File: "main.go", StartLine: 5},
+			{ID: "middleware:RequireJWT@surface:http:POST /d:main.go:28", Layer: graph.LayerMiddleware, Kind: "middleware", Name: "RequireJWT", File: "main.go", StartLine: 28, Controls: []string{"auth_jwt"}},
+			{ID: "domain:handleB", Layer: graph.LayerDomain, Kind: "func", Name: "handleB", File: "main.go", StartLine: 35},
+		},
+		Edges: []graph.Edge{
+			{From: "surface:http:GET /b:main.go:20", To: "middleware:RequireJWT@surface:http:GET /b:main.go:20", Kind: graph.EdgeRoutesTo, Controls: []string{"auth_jwt"}},
+			{From: "middleware:RequireJWT@surface:http:GET /b:main.go:20", To: "middleware:AuditMW@surface:http:GET /b:main.go:20", Kind: graph.EdgeRoutesTo, Controls: []string{"auth_jwt"}},
+			{From: "middleware:AuditMW@surface:http:GET /b:main.go:20", To: "domain:handleB", Kind: graph.EdgeGuards, Controls: []string{"auth_jwt"}},
+			{From: "surface:http:POST /d:main.go:28", To: "middleware:RequireJWT@surface:http:POST /d:main.go:28", Kind: graph.EdgeRoutesTo, Controls: []string{"auth_jwt"}},
+			{From: "middleware:RequireJWT@surface:http:POST /d:main.go:28", To: "domain:handleB", Kind: graph.EdgeGuards, Controls: []string{"auth_jwt"}},
+		},
+	}
+
+	delDelta, err := CompareGraphs(base, headDeletedAAddedD, nil)
+	if err != nil {
+		t.Fatalf("CompareGraphs(deleted-vs-added): %v", err)
+	}
+	var sawRemovedRequireJWTOnA, sawAddedRequireJWTOnD bool
+	for _, rn := range delDelta.RemovedNodes {
+		if rn.ID == "middleware:RequireJWT@surface:http:GET /a:main.go:10" {
+			sawRemovedRequireJWTOnA = true
+		}
+	}
+	for _, hn := range delDelta.Graph.Nodes {
+		if hn.ID == "middleware:RequireJWT@surface:http:POST /d:main.go:28" && hn.DiffState == graph.DiffAdded {
+			sawAddedRequireJWTOnD = true
+		}
+	}
+	if !sawRemovedRequireJWTOnA || !sawAddedRequireJWTOnD {
+		t.Fatalf("expected RequireJWT@/a removed and RequireJWT@/d added (zero cross-route stealing), removed=%v nodes=%v",
+			delDelta.RemovedNodes, delDelta.Graph.Nodes)
+	}
+}

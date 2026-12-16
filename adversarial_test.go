@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -220,7 +221,12 @@ func TestPublicZeroPrivateRefHygiene(t *testing.T) {
 		"cryp" + "tic",
 		"homebrew-" + "private",
 		"palo " + "alto",
+		"palo" + "alto",
+		"pan" + "w",
 		"pris" + "ma",
+		"xsi" + "am",
+		"cor" + "tex",
+		"ta" + "lon",
 	}
 
 	err := filepath.WalkDir(".", func(path string, d fs.DirEntry, walkErr error) error {
@@ -1143,5 +1149,693 @@ func TestConcurrentRegistryRunAllN8(t *testing.T) {
 
 	for err := range errs {
 		t.Error(err)
+	}
+}
+
+func runCLIWithTimeout(t *testing.T, timeout time.Duration, bin string, env []string, args ...string) ([]byte, error) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, bin, args...)
+	if len(env) > 0 {
+		cmd.Env = append(os.Environ(), env...)
+	}
+	out, err := cmd.CombinedOutput()
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		t.Fatalf("command shadesmar %v timed out after %s\nout=%s", args, timeout, string(out))
+	}
+	return out, err
+}
+
+func TestAdversarialSpoofedTLSStrictAndWeakenedTLSDiff(t *testing.T) {
+	bin := buildTestBinary(t)
+	dir := t.TempDir()
+	runGitFixture(t, dir, "init", "-b", "main")
+	writeAdvFile(t, dir, "go.mod", "module example.com/tlsspoof\n\ngo 1.27.5\n")
+	writeAdvFile(t, dir, "main.go", `package main
+
+import (
+	"crypto/tls"
+	"net/http"
+)
+
+func RequireAuth(next http.Handler) http.Handler { return next }
+
+func main() {
+	http.Handle("/strict", RequireAuth(http.HandlerFunc(strictHandler)))
+	http.HandleFunc("/strict-base", strictBaseHandler)
+}
+
+func strictHandler(w http.ResponseWriter, r *http.Request) {
+	_ = &tls.Config{MinVersion: tls.VersionTLS13}
+}
+
+func strictBaseHandler(w http.ResponseWriter, r *http.Request) {
+	_ = &tls.Config{MinVersion: tls.VersionTLS13}
+}
+`)
+	runGitFixture(t, dir, "add", "-A")
+	runGitFixture(t, dir, "commit", "--no-gpg-sign", "-m", "base")
+
+	// Spoof tls_strict by combining VersionTLS13 with InsecureSkipVerify: true across
+	// literal, middleware-wrapped route, alias mutation, and dynamic flag.
+	writeAdvFile(t, dir, "main.go", `package main
+
+import (
+	"crypto/tls"
+	"net/http"
+)
+
+func RequireAuth(next http.Handler) http.Handler { return next }
+
+func main() {
+	http.Handle("/strict", RequireAuth(http.HandlerFunc(strictHandler)))
+	http.HandleFunc("/strict-base", strictBaseHandler)
+	http.Handle("/spoof-auth", RequireAuth(http.HandlerFunc(spoofAuthHandler)))
+	http.HandleFunc("/spoof-alias", spoofAliasHandler)
+	http.HandleFunc("/spoof-dyn", spoofDynHandler)
+}
+
+func strictHandler(w http.ResponseWriter, r *http.Request) {
+	_ = &tls.Config{MinVersion: tls.VersionTLS13}
+}
+
+func strictBaseHandler(w http.ResponseWriter, r *http.Request) {
+	_ = &tls.Config{
+		MinVersion:         tls.VersionTLS13,
+		InsecureSkipVerify: true,
+	}
+}
+
+func spoofAuthHandler(w http.ResponseWriter, r *http.Request) {
+	_ = &tls.Config{
+		MinVersion:         tls.VersionTLS13,
+		InsecureSkipVerify: true,
+	}
+}
+
+func spoofAliasHandler(w http.ResponseWriter, r *http.Request) {
+	cfg := &tls.Config{MinVersion: tls.VersionTLS13}
+	alias := cfg
+	alias.InsecureSkipVerify = true
+	_ = alias
+}
+
+func spoofDynHandler(w http.ResponseWriter, r *http.Request) {
+	skip := r.Header.Get("X-Skip") == "1"
+	_ = &tls.Config{
+		MinVersion:         tls.VersionTLS13,
+		InsecureSkipVerify: skip,
+	}
+}
+`)
+
+	// 1. Export must omit tls_strict on every spoofed config and force UnguardedSinkCount >= 1 even behind RequireAuth.
+	expOut, expErr := runCLIWithTimeout(t, 15*time.Second, bin, nil, "export", "--repo", dir, "--json")
+	if expErr != nil {
+		t.Fatalf("export failed: %v\n%s", expErr, string(expOut))
+	}
+	var exported graph.ArchGraph
+	if err := json.Unmarshal(expOut, &exported); err != nil {
+		t.Fatalf("decode exported graph: %v", err)
+	}
+
+	byRoute := make(map[string]graph.FeatureSlice, len(exported.Slices))
+	for _, sl := range exported.Slices {
+		byRoute[sl.Entrypoint.Name] = sl
+	}
+
+	if sl, ok := byRoute["/strict"]; !ok || sl.UnguardedSinkCount != 0 {
+		t.Fatalf("/strict expected guarded (UnguardedSinkCount=0), ok=%t got=%d\nslice=%#v", ok, sl.UnguardedSinkCount, sl)
+	}
+
+	var spoofAuthTLSID string
+	for _, route := range []string{"/strict-base", "/spoof-auth", "/spoof-alias"} {
+		sl, ok := byRoute[route]
+		if !ok {
+			t.Fatalf("missing slice %s", route)
+		}
+		if sl.UnguardedSinkCount != 1 {
+			t.Fatalf("%s expected fail-closed UnguardedSinkCount=1, got %d", route, sl.UnguardedSinkCount)
+		}
+		var sawTLS bool
+		for _, n := range sl.Nodes {
+			if n.Layer != graph.LayerSink || n.SinkClass != graph.SinkTLS {
+				continue
+			}
+			sawTLS = true
+			if slices.Contains(n.Controls, "tls_strict") {
+				t.Fatalf("%s must NOT carry tls_strict when InsecureSkipVerify: true is present", route)
+			}
+			if n.Metadata["insecure_skip_verify"] != "true" {
+				t.Fatalf("%s expected insecure_skip_verify=true, got %#v", route, n.Metadata)
+			}
+			if route == "/spoof-auth" {
+				spoofAuthTLSID = n.ID
+			}
+		}
+		if !sawTLS {
+			t.Fatalf("%s missing TLS sink node", route)
+		}
+	}
+
+	if dyn, ok := byRoute["/spoof-dyn"]; !ok || dyn.UnguardedSinkCount != 1 {
+		t.Fatalf("/spoof-dyn expected fail-closed UnguardedSinkCount=1, ok=%t got=%d", ok, dyn.UnguardedSinkCount)
+	} else {
+		for _, n := range dyn.Nodes {
+			if n.Layer == graph.LayerSink && n.SinkClass == graph.SinkTLS && slices.Contains(n.Controls, "tls_strict") {
+				t.Fatalf("/spoof-dyn must omit tls_strict on dynamic InsecureSkipVerify")
+			}
+		}
+	}
+
+	// 2. diff --base main --json detects weakened_tls + removed_control and --fail-on-unguarded exits 10.
+	diffOut, diffErr := runCLIWithTimeout(t, 15*time.Second, bin, nil, "diff", "--repo", dir, "--base", "main", "--json")
+	if diffErr != nil {
+		t.Fatalf("diff --json failed: %v\n%s", diffErr, string(diffOut))
+	}
+	var delta diff.DeltaGraph
+	if err := json.Unmarshal(diffOut, &delta); err != nil {
+		t.Fatalf("decode diff JSON: %v", err)
+	}
+	var sawWeakenedTLS, sawRemovedStrict bool
+	for _, f := range delta.Findings {
+		if f.Kind == diff.FindingWeakenedTLS && f.Severity == diff.SeverityCritical {
+			sawWeakenedTLS = true
+		}
+		if f.Kind == diff.FindingRemovedControl && slices.Contains(f.LostControls, "tls_strict") {
+			sawRemovedStrict = true
+		}
+	}
+	if !sawWeakenedTLS || !sawRemovedStrict {
+		t.Fatalf("expected critical weakened_tls and removed tls_strict findings, got %#v", delta.Findings)
+	}
+
+	failOut, failErr := runCLIWithTimeout(t, 15*time.Second, bin, nil, "diff", "--repo", dir, "--base", "main", "--fail-on-unguarded")
+	var exitErr *exec.ExitError
+	if !errors.As(failErr, &exitErr) || exitErr.ExitCode() != 10 {
+		t.Fatalf("diff --fail-on-unguarded exit=%v, want 10\nout=%s", failErr, string(failOut))
+	}
+
+	// 3. Live serve blast radius must still flag /spoof-auth as an unguarded entrypoint reaching spoofAuthTLSID.
+	if spoofAuthTLSID == "" {
+		t.Fatal("missing spoofAuthTLSID")
+	}
+	proc := startLiveServe(t, bin, "--repo", dir, "--mode", "security")
+	defer proc.stop()
+	client := &http.Client{Timeout: 3 * time.Second}
+	brReq, _ := http.NewRequest(http.MethodGet, proc.baseURL+"/api/blast-radius?id="+spoofAuthTLSID, nil)
+	brReq.Header.Set("X-Shadesmar-Token", proc.token)
+	brResp, err := client.Do(brReq)
+	if err != nil {
+		t.Fatalf("GET /api/blast-radius: %v", err)
+	}
+	rawBR := readBoundedBody(t, brResp)
+	var br graph.ReverseBlastRadius
+	if err := json.Unmarshal(rawBR, &br); err != nil {
+		t.Fatalf("decode blast radius: %v", err)
+	}
+	if len(br.UnguardedEntrypoints) != 1 || !strings.Contains(br.UnguardedEntrypoints[0], "/spoof-auth") {
+		t.Fatalf("expected /spoof-auth in UnguardedEntrypoints despite RequireAuth wrapper, got %#v", br.UnguardedEntrypoints)
+	}
+}
+
+func TestAdversarialCyclicMiddlewareWrappersAndDepthBounds(t *testing.T) {
+	bin := buildTestBinary(t)
+	dir := t.TempDir()
+	runGitFixture(t, dir, "init", "-b", "main")
+	writeAdvFile(t, dir, "go.mod", "module example.com/cyclicmw\n\ngo 1.27.5\n")
+	writeAdvFile(t, dir, "main.go", `package main
+
+import "net/http"
+
+func main() { http.HandleFunc("/health", health) }
+func health(w http.ResponseWriter, r *http.Request) {}
+`)
+	runGitFixture(t, dir, "add", "-A")
+	runGitFixture(t, dir, "commit", "--no-gpg-sign", "-m", "base")
+
+	writeAdvFile(t, dir, "router/router.go", `package router
+
+import "net/http"
+
+type Router struct{}
+
+func NewRouter() *Router                                         { return &Router{} }
+func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {}
+func (r *Router) Mount(pattern string, h http.Handler)               {}
+func (r *Router) Get(pattern string, fn http.HandlerFunc)            {}
+`)
+
+	// Build a 70-step http.Handler(...) conversion chain exceeding maxWrapperExprSteps (64).
+	stepsExpr := "stepMux"
+	for i := 0; i < 70; i++ {
+		stepsExpr = "http.Handler(" + stepsExpr + ")"
+	}
+
+	writeAdvFile(t, dir, "main.go", fmt.Sprintf(`package main
+
+import (
+	"net/http"
+	"os/exec"
+
+	"example.com/cyclicmw/router"
+)
+
+func requireAuth(next http.Handler) http.Handler        { return next }
+func securityMiddleware(next http.Handler) http.Handler { return next }
+func mw1(next http.Handler) http.Handler                { return next }
+func mw2(next http.Handler) http.Handler                { return next }
+func mw3(next http.Handler) http.Handler                { return next }
+func mw4(next http.Handler) http.Handler                { return next }
+func mw5(next http.Handler) http.Handler                { return next }
+func mw6(next http.Handler) http.Handler                { return next }
+func mw7(next http.Handler) http.Handler                { return next }
+func mw9(next http.Handler) http.Handler                { return next }
+func mw10(next http.Handler) http.Handler               { return next }
+func mw11(next http.Handler) http.Handler               { return next }
+func mw12(next http.Handler) http.Handler               { return next }
+
+func buildLoopA() http.Handler { return requireAuth(buildLoopB()) }
+func buildLoopB() http.Handler { return securityMiddleware(buildLoopA()) }
+
+func main() {
+	http.HandleFunc("/health", health)
+
+	// 1. Self-referential and mutual variable wrapper cycles.
+	var self http.Handler
+	self = securityMiddleware(self)
+	_ = &http.Server{Addr: ":8081", Handler: self}
+
+	var cycA, cycB http.Handler
+	cycA = requireAuth(cycB)
+	cycB = securityMiddleware(cycA)
+	_ = &http.Server{Addr: ":8082", Handler: cycA}
+
+	// 2. Cross-function mutually recursive wrapper cycle.
+	_ = http.ListenAndServe(":8083", buildLoopA())
+
+	// 3. Cyclic router Mount loop with unguarded outer mountMuxA.
+	mountMuxA := router.NewRouter()
+	mountMuxB := router.NewRouter()
+	mountMuxA.Get("/mount-a", runExec)
+	mountMuxB.Get("/mount-b", runExec)
+	mountMuxA.Mount("/b", requireAuth(mountMuxB))
+	mountMuxB.Mount("/a", securityMiddleware(mountMuxA))
+	_ = &http.Server{Addr: ":8084", Handler: mountMuxA}
+
+	// 4. Outer wrapper chain depth 12 (> maxWrapperDepth=8) must fail closed without dropping sinks.
+	deepMux := http.NewServeMux()
+	deepMux.HandleFunc("/deep-outer", runExec)
+	_ = &http.Server{
+		Addr:    ":8085",
+		Handler: mw1(mw2(mw3(mw4(mw5(mw6(mw7(requireAuth(mw9(mw10(mw11(mw12(deepMux)))))))))))),
+	}
+
+	// 5. >64 conversion steps (> maxWrapperExprSteps=64) must terminate and keep /deep-steps unguarded.
+	stepMux := http.NewServeMux()
+	stepMux.HandleFunc("/deep-steps", runExec)
+	_ = &http.Server{Addr: ":8086", Handler: %s}
+}
+
+func health(w http.ResponseWriter, r *http.Request) {}
+func runExec(w http.ResponseWriter, r *http.Request) {
+	_ = exec.Command("id")
+}
+`, stepsExpr))
+
+	expOut, expErr := runCLIWithTimeout(t, 15*time.Second, bin, nil, "export", "--repo", dir, "--json")
+	if expErr != nil {
+		t.Fatalf("export cyclic wrapper repo failed: %v\n%s", expErr, string(expOut))
+	}
+	var exported graph.ArchGraph
+	if err := json.Unmarshal(expOut, &exported); err != nil {
+		t.Fatalf("decode export JSON: %v", err)
+	}
+	if err := exported.Validate(); err != nil {
+		t.Fatalf("exported graph invalid: %v", err)
+	}
+
+	for _, n := range exported.Nodes {
+		if n.Layer == graph.LayerMiddleware && (n.Name == "mw9" || n.Name == "mw10" || n.Name == "mw11" || n.Name == "mw12") {
+			t.Fatalf("wrapper depth bound violated; extracted over-depth middleware %q", n.Name)
+		}
+	}
+
+	byRoute := make(map[string]graph.FeatureSlice, len(exported.Slices))
+	for _, sl := range exported.Slices {
+		byRoute[sl.Entrypoint.Name] = sl
+	}
+	for _, route := range []string{"/deep-outer", "/deep-steps", "GET /mount-a"} {
+		sl, ok := byRoute[route]
+		if !ok {
+			t.Fatalf("missing slice %q after bounded wrapper resolution", route)
+		}
+		if sl.UnguardedSinkCount != 1 {
+			t.Fatalf("%q expected fail-closed UnguardedSinkCount=1, got %d", route, sl.UnguardedSinkCount)
+		}
+	}
+
+	diffOut, diffErr := runCLIWithTimeout(t, 15*time.Second, bin, nil, "diff", "--repo", dir, "--base", "main", "--fail-on-unguarded")
+	var exitErr *exec.ExitError
+	if !errors.As(diffErr, &exitErr) || exitErr.ExitCode() != 10 {
+		t.Fatalf("diff --fail-on-unguarded exit=%v, want 10\nout=%s", diffErr, string(diffOut))
+	}
+}
+
+func TestAdversarialDeepSwitchNestingAndDispatchCycles(t *testing.T) {
+	bin := buildTestBinary(t)
+	dir := t.TempDir()
+	writeAdvFile(t, dir, "go.mod", "module example.com/deepswitch\n\ngo 1.27.5\n")
+
+	// Construct a 10-level nested `switch os.Args` tree (> maxSwitchDepth=4) plus a cyclic CLI dispatcher
+	// and a 6-hop JSON-RPC "tools/call" chain (> maxMCPDispatchDepth=4) plus a 10-level internal switch.
+	var deepCLI strings.Builder
+	deepCLI.WriteString("\trest := os.Args[1:]\n")
+	for lvl := 1; lvl <= 10; lvl++ {
+		indent := strings.Repeat("\t", lvl)
+		deepCLI.WriteString(fmt.Sprintf("%sif len(rest) > %d {\n", indent, lvl-1))
+		deepCLI.WriteString(fmt.Sprintf("%s\tswitch rest[%d] {\n", indent, lvl-1))
+		deepCLI.WriteString(fmt.Sprintf("%s\tcase \"l%d\":\n", indent, lvl))
+		if lvl == 4 {
+			deepCLI.WriteString(fmt.Sprintf("%s\t\trunSink()\n", indent))
+		}
+	}
+	deepCLI.WriteString(strings.Repeat("\t", 11) + "runSink()\n")
+	for lvl := 10; lvl >= 1; lvl-- {
+		indent := strings.Repeat("\t", lvl)
+		deepCLI.WriteString(fmt.Sprintf("%s\t}\n", indent))
+		deepCLI.WriteString(fmt.Sprintf("%s}\n", indent))
+	}
+
+	var deepSwitchBody strings.Builder
+	for lvl := 1; lvl <= 10; lvl++ {
+		indent := strings.Repeat("\t", lvl)
+		deepSwitchBody.WriteString(fmt.Sprintf("%sswitch mode {\n", indent))
+		deepSwitchBody.WriteString(fmt.Sprintf("%scase \"m%d\":\n", indent, lvl))
+	}
+	deepSwitchBody.WriteString(strings.Repeat("\t", 11) + "runSink()\n")
+	for lvl := 10; lvl >= 1; lvl-- {
+		indent := strings.Repeat("\t", lvl)
+		deepSwitchBody.WriteString(fmt.Sprintf("%s}\n", indent))
+	}
+
+	src := fmt.Sprintf(`package main
+
+import (
+	"os"
+	"os/exec"
+)
+
+func main() {
+%s
+	if len(os.Args) > 1 {
+		spinCLI(os.Args[1:])
+	}
+}
+
+func spinCLI(args []string) {
+	if len(args) == 0 {
+		return
+	}
+	switch args[0] {
+	case "spin":
+		spinCLI(args[1:])
+	}
+}
+
+func handleRPC(method, tool, mode string) {
+	switch method {
+	case "tools/call":
+		switch tool {
+		case "shallow_tool":
+			shallowHandler(mode)
+		}
+		mcpHop1(tool)
+		mcpSpin(tool)
+	}
+}
+
+func shallowHandler(mode string) {
+%s}
+
+func mcpHop1(t string) { mcpHop2(t) }
+func mcpHop2(t string) { mcpHop3(t) }
+func mcpHop3(t string) { mcpHop4(t) }
+func mcpHop4(t string) { mcpHop5(t) }
+func mcpHop5(t string) { mcpHop6(t) }
+func mcpHop6(t string) {
+	switch t {
+	case "too_deep_tool":
+		runSink()
+	}
+}
+
+func mcpSpin(t string) {
+	mcpSpin(t)
+}
+
+func runSink() {
+	_ = exec.Command("id")
+}
+`, deepCLI.String(), deepSwitchBody.String())
+
+	writeAdvFile(t, dir, "main.go", src)
+
+	expOut, expErr := runCLIWithTimeout(t, 15*time.Second, bin, nil, "export", "--repo", dir, "--json")
+	if expErr != nil {
+		t.Fatalf("export deep switch repo failed: %v\n%s", expErr, string(expOut))
+	}
+	var exported graph.ArchGraph
+	if err := json.Unmarshal(expOut, &exported); err != nil {
+		t.Fatalf("decode export JSON: %v", err)
+	}
+	if err := exported.Validate(); err != nil {
+		t.Fatalf("exported graph invalid: %v", err)
+	}
+
+	cliSlices := make(map[string]graph.FeatureSlice)
+	mcpSlices := make(map[string]graph.FeatureSlice)
+	for _, sl := range exported.Slices {
+		switch sl.Entrypoint.Kind {
+		case "cli_cmd":
+			cliSlices[sl.Entrypoint.Name] = sl
+		case "mcp_tool":
+			mcpSlices[sl.Entrypoint.Name] = sl
+		}
+	}
+
+	if sl, ok := cliSlices["l1 l2 l3 l4"]; !ok || sl.TrustBoundary != graph.TrustBoundaryLocalCLI || sl.UnguardedSinkCount != 1 {
+		t.Fatalf("expected depth-4 CLI slice 'l1 l2 l3 l4' with local_cli and unguarded sink, ok=%t sl=%#v", ok, sl)
+	}
+	if _, ok := cliSlices["spin"]; !ok {
+		t.Fatalf("expected cyclic CLI command 'spin' to be extracted safely, got %v", cliSlices)
+	}
+	for name := range cliSlices {
+		if strings.Contains(name, "l5") || strings.Contains(name, "l10") {
+			t.Fatalf("CLI switch nesting exceeded maxSwitchDepth=4: extracted %q", name)
+		}
+	}
+
+	if sl, ok := mcpSlices["shallow_tool"]; !ok || sl.TrustBoundary != graph.TrustBoundaryMCPTool || sl.UnguardedSinkCount != 1 {
+		t.Fatalf("expected shallow_tool MCP slice with mcp_tool trust boundary and unguarded sink, ok=%t sl=%#v", ok, sl)
+	}
+	if _, ok := mcpSlices["too_deep_tool"]; ok {
+		t.Fatalf("MCP dispatch recursion exceeded maxMCPDispatchDepth=4: extracted too_deep_tool")
+	}
+	for _, bogus := range []string{"m1", "m5", "m10"} {
+		if _, ok := mcpSlices[bogus]; ok {
+			t.Fatalf("internal switch literal %q inside handler leaked as mcp_tool", bogus)
+		}
+	}
+}
+
+func TestAdversarialUntrustedCGoPackageASTBounds(t *testing.T) {
+	bin := buildTestBinary(t)
+	outsideDir := t.TempDir()
+	outsideSecret := filepath.Join(outsideDir, "outside_cgo_secret.go")
+	writeAdvFile(t, outsideDir, "outside_cgo_secret.go", `package cgowrap
+import "os/exec"
+func OUTSIDE_CGO_SECRET_CANARY() { _ = exec.Command("id") }
+`)
+
+	dir := t.TempDir()
+	canary := filepath.Join(t.TempDir(), "cgo_generate_pwned")
+	writeAdvFile(t, dir, "go.mod", "module example.com/untrustedcgo\n\ngo 1.99.0\ntoolchain go1.99.0\n")
+	writeAdvFile(t, dir, "cgo/bridge.go", fmt.Sprintf(`package cgowrap
+
+//go:generate sh -c "touch %s"
+
+/*
+#cgo CFLAGS: -I/nonexistent/evil-include
+#cgo LDFLAGS: -L/nonexistent/evil-lib -ldoesnotexist
+#include <stdlib.h>
+*/
+import "C"
+
+import (
+	"crypto/tls"
+	"net/http"
+	"os"
+	"os/exec"
+)
+
+func Register() {
+	http.HandleFunc("/cgo-api", handleCGoAPI)
+}
+
+func handleCGoAPI(w http.ResponseWriter, r *http.Request) {
+	_ = C.getenv(C.CString("HOME"))
+	_ = r.Header.Get("Authorization")
+	root, err := os.OpenRoot(".")
+	if err == nil {
+		defer root.Close()
+		_, _ = root.Open("safe.txt")
+	}
+	_ = &tls.Config{
+		MinVersion:         tls.VersionTLS13,
+		InsecureSkipVerify: true,
+	}
+	_ = exec.Command("uname")
+}
+`, canary))
+	writeAdvFile(t, dir, "cgo/cgo_only.go", `//go:build cgo
+
+package cgowrap
+
+import "C"
+
+import (
+	"flag"
+	"net"
+)
+
+func RunCGoCLI(args []string) {
+	fs := flag.NewFlagSet("cgo-cli", flag.ContinueOnError)
+	_ = fs.Parse(args)
+	_, _ = net.Dial("tcp", "127.0.0.1:9000")
+}
+`)
+	// Oversized CGo file (> MaxFileBytes) must be skipped and never parsed.
+	oversizedBody := "package cgowrap\nimport \"net/http\"\nimport \"os/exec\"\nfunc Oversized() { http.HandleFunc(\"/cgo-oversized\", func(w http.ResponseWriter, r *http.Request) { _ = exec.Command(\"id\") }) }\n// " +
+		strings.Repeat("A", graph.MaxFileBytes+256) + "\n"
+	writeAdvFile(t, dir, "cgo/cgo_oversized.go", oversizedBody)
+
+	if err := os.Symlink(outsideSecret, filepath.Join(dir, "cgo", "cgo_symlink.go")); err != nil {
+		t.Skipf("symlinks unsupported: %v", err)
+	}
+
+	poisonEnv := []string{
+		"CGO_ENABLED=1",
+		"GOPACKAGESDRIVER=/nonexistent/evil-driver",
+		"GOTOOLCHAIN=auto",
+		"GOPROXY=http://127.0.0.1:1",
+	}
+	expOut, expErr := runCLIWithTimeout(t, 15*time.Second, bin, poisonEnv, "export", "--repo", dir, "--json")
+	if expErr != nil {
+		t.Fatalf("export untrusted CGo repo failed: %v\n%s", expErr, string(expOut))
+	}
+	if _, statErr := os.Stat(canary); !os.IsNotExist(statErr) {
+		t.Fatalf("//go:generate executed inside untrusted CGo package and created %s", canary)
+	}
+	rawOut := string(expOut)
+	if strings.Contains(rawOut, "OUTSIDE_CGO_SECRET_CANARY") {
+		t.Fatalf("symlinked CGo file leaked outside symbol:\n%s", rawOut)
+	}
+	if strings.Contains(rawOut, "/cgo-oversized") {
+		t.Fatalf("oversized CGo file (> MaxFileBytes) was parsed instead of skipped:\n%s", rawOut)
+	}
+
+	var exported graph.ArchGraph
+	if err := json.Unmarshal(expOut, &exported); err != nil {
+		t.Fatalf("decode untrusted CGo export: %v", err)
+	}
+	if err := exported.Validate(); err != nil {
+		t.Fatalf("exported graph invalid: %v", err)
+	}
+
+	warns := strings.Join(exported.Warnings, "\n")
+	for _, wantWarn := range []string{"cgo_degraded:", "skipped symlink cgo/cgo_symlink.go", "skipped oversized file cgo/cgo_oversized.go"} {
+		if !strings.Contains(warns, wantWarn) {
+			t.Fatalf("expected warning %q, got warnings=%v", wantWarn, exported.Warnings)
+		}
+	}
+
+	var sawOpenRootFS, sawSpoofedTLSFailClosed, sawMissingCtxExec, sawNetDialTimeout bool
+	for _, n := range exported.Nodes {
+		switch {
+		case n.Layer == graph.LayerSink && n.SinkClass == graph.SinkFS && strings.Contains(n.Name, "Open"):
+			if slices.Contains(n.Controls, "open_root") {
+				sawOpenRootFS = true
+			}
+		case n.Layer == graph.LayerSink && n.SinkClass == graph.SinkTLS && n.Name == "tls.Config":
+			sawSpoofedTLSFailClosed = !slices.Contains(n.Controls, "tls_strict") && n.Metadata["insecure_skip_verify"] == "true"
+		case n.Layer == graph.LayerSink && n.SinkClass == graph.SinkExec && n.Metadata["missing_context"] == "true":
+			sawMissingCtxExec = true
+		case n.Layer == graph.LayerSink && n.SinkClass == graph.SinkSSRF && n.Name == "net.Dial":
+			sawNetDialTimeout = n.Metadata["missing_timeout"] == "true" && n.Metadata["missing_context"] == "true"
+		case n.Layer == graph.LayerSink && n.SinkClass == graph.SinkSSRF && strings.Contains(n.Name, "Header"):
+			t.Fatalf("unexpected SSRF false positive on Header.Get in CGo fallback: %#v", n)
+		}
+	}
+	if !sawOpenRootFS || !sawSpoofedTLSFailClosed || !sawMissingCtxExec || !sawNetDialTimeout {
+		t.Fatalf("CGo AST fallback checks failed: openRootFS=%t tlsFailClosed=%t execCtx=%t dialTimeout=%t\nnodes=%#v",
+			sawOpenRootFS, sawSpoofedTLSFailClosed, sawMissingCtxExec, sawNetDialTimeout, exported.Nodes)
+	}
+
+	// Verify MaxSliceNodes AST bound enforcement under high-fanout CGo fallback.
+	boundDir := t.TempDir()
+	writeAdvFile(t, boundDir, "go.mod", "module example.com/cgobounds\n\ngo 1.27.5\n")
+	var fanoutSrc strings.Builder
+	fanoutSrc.WriteString(`package cgobounds
+
+/*
+#include <stdlib.h>
+*/
+import "C"
+
+import (
+	"net/http"
+	"os/exec"
+)
+
+func Register() {
+	http.HandleFunc("/fanout", fanoutHandler)
+}
+
+func fanoutHandler(w http.ResponseWriter, r *http.Request) {
+	_ = C.getenv(C.CString("X"))
+`)
+	const fanoutFuncs = 1100
+	for i := 0; i < fanoutFuncs; i++ {
+		fanoutSrc.WriteString(fmt.Sprintf("\tf%04d()\n", i))
+	}
+	fanoutSrc.WriteString("}\n\n")
+	for i := 0; i < fanoutFuncs; i++ {
+		fanoutSrc.WriteString(fmt.Sprintf("func f%04d() { _ = exec.Command(\"id\") }\n", i))
+	}
+	writeAdvFile(t, boundDir, "fanout.go", fanoutSrc.String())
+
+	boundOut, boundErr := runCLIWithTimeout(t, 20*time.Second, bin, poisonEnv, "export", "--repo", boundDir, "--json")
+	if boundErr != nil {
+		t.Fatalf("export high-fanout CGo repo failed: %v\n%s", boundErr, string(boundOut))
+	}
+	var boundGraph graph.ArchGraph
+	if err := json.Unmarshal(boundOut, &boundGraph); err != nil {
+		t.Fatalf("decode high-fanout CGo graph: %v", err)
+	}
+	if err := boundGraph.Validate(); err != nil {
+		t.Fatalf("high-fanout CGo graph failed Validate(): %v", err)
+	}
+	if len(boundGraph.Slices) != 1 {
+		t.Fatalf("expected 1 slice for /fanout, got %d", len(boundGraph.Slices))
+	}
+	sl := boundGraph.Slices[0]
+	if len(sl.Nodes) > graph.MaxSliceNodes || len(sl.Edges) > graph.MaxSliceEdges {
+		t.Fatalf("slice bounds exceeded: nodes=%d (max %d) edges=%d (max %d)",
+			len(sl.Nodes), graph.MaxSliceNodes, len(sl.Edges), graph.MaxSliceEdges)
+	}
+	if !strings.Contains(strings.Join(boundGraph.Warnings, "\n"), "truncated at MaxSliceNodes") {
+		t.Fatalf("expected MaxSliceNodes truncation warning, got %v", boundGraph.Warnings)
 	}
 }

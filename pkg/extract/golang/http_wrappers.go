@@ -7,8 +7,6 @@ import (
 	"go/types"
 	"slices"
 	"strings"
-
-	"github.com/bonjoski/shadesmar/pkg/graph"
 )
 
 const (
@@ -907,18 +905,6 @@ func (gb *graphBuilder) propagateOuterHTTPMiddleware() {
 		}
 		combined = append(combined, route.localMW...)
 		combined = dedupMiddlewareRefs(combined)
-		for _, mw := range combined {
-			gb.addNode(graph.Node{
-				ID:        mw.id,
-				Layer:     graph.LayerMiddleware,
-				Kind:      "middleware",
-				Name:      mw.name,
-				File:      mw.file,
-				StartLine: mw.line,
-				EndLine:   mw.line,
-				Controls:  mw.controls,
-			})
-		}
 		gb.linkEntrypointTarget(route.entryID, route.pf, route.targetExpr, combined)
 	}
 }
@@ -1050,16 +1036,6 @@ func (gb *graphBuilder) resolveOuterExpr(pf *parsedFile, ownerKey string, pos to
 				line:     wLine,
 				controls: controls,
 			}
-			gb.addNode(graph.Node{
-				ID:        mwRef.id,
-				Layer:     graph.LayerMiddleware,
-				Kind:      "middleware",
-				Name:      mwRef.name,
-				File:      mwRef.file,
-				StartLine: mwRef.line,
-				EndLine:   mwRef.line,
-				Controls:  mwRef.controls,
-			})
 			nextChain := append(append([]middlewareRef(nil), chain...), mwRef)
 			return gb.resolveOuterExpr(pf, ownerKey, pos, innerArg, nextChain, depth+1, st)
 		}

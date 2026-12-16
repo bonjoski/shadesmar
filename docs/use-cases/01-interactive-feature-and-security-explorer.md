@@ -4,8 +4,8 @@
 
 Static full-repo call graphs generate thousands of noisy nodes (logging, string formatting, helper boilerplate) that obscure two critical questions when onboarding onto or auditing a Go repository:
 
-1. **What features actually exist** across HTTP/gRPC endpoints, Cobra/`flag` CLI subcommands, and MCP tool handlers?
-2. **Which privileged sinks** (`sql`, `exec`, `fs`, `ssrf`, `tls`, `secret`) are reachable from untrusted entrypoints without security controls (`auth_jwt`, `auth_rbac`, `input_validation`, `rate_limit`, `open_root`, `tls_strict`)?
+1. **What features actually exist** across HTTP/gRPC endpoints (including outer `http.Server{Handler: mw(mux)}` wrappers), Cobra/`flag`/`switch os.Args` CLI subcommands, and SDK or zero-dependency JSON-RPC `tools/call` MCP tool handlers?
+2. **Which privileged sinks** (`sql`, `exec`, `fs`, `ssrf`, `tls`, `secret`) are reachable from untrusted network or MCP entrypoints (`network_http`, `network_grpc`, `mcp_tool`) versus expected `local_cli` workflows without security controls (`auth_jwt`, `auth_rbac`, `input_validation`, `rate_limit`, `open_root`, `tls_strict`)?
 
 `shadesmar serve` solves both in one `127.0.0.1:0` loopback Web UI by decomposing the repository into clickable **4-layer vertical feature slices** (`surface → middleware → domain → sink`) with a first-class **Security & Trust-Boundary Lens** and **Reverse Blast-Radius Lookup**.
 
@@ -23,8 +23,8 @@ Static full-repo call graphs generate thousands of noisy nodes (logging, string 
 
 ```mermaid
 flowchart LR
-    Repo["Local Go Repo<br/>(os.OpenRoot, GOPACKAGESDRIVER=off)"] --> Extract["pkg/extract/golang<br/>(HTTP/gRPC, Cobra/flag, MCP -> 6 Sink Classes)"]
-    Extract --> Slice["pkg/graph<br/>(10-30 Node FeatureSlices + Reverse Blast Index)"]
+    Repo["Local Go Repo<br/>(os.OpenRoot, CGO_ENABLED=0 + cgo_degraded AST)"] --> Extract["pkg/extract/golang<br/>(HTTP/gRPC + Outer MW, CLI switch, MCP -> 6 Sink Classes)"]
+    Extract --> Slice["pkg/graph<br/>(TrustBoundary FeatureSlices + Reverse Blast Index)"]
     Slice --> Server["Hardened 127.0.0.1:0 HTTP Server<br/>(CSPRNG #token, Host Guard, Strict CSP)"]
 
     subgraph UI ["Embedded 3-Mode Web UI (Zero innerHTML)"]
@@ -48,10 +48,11 @@ flowchart LR
 
 ## 5. Step-by-Step Recipe
 
-### Step 1: Verify Local Toolchain
+### Step 1: Verify Local Toolchain & Inspect Flags
 
 ```bash
 shadesmar doctor
+shadesmar serve --help
 ```
 
 ### Step 2: Launch the Local Explorer
@@ -82,7 +83,10 @@ The browser extracts `#token=...` into `sessionStorage`, strips the fragment fro
 ### Step 4: Navigate the 3 Modes & Reverse Blast Radius
 
 1. **Architecture Mode:** Click any slice in **Feature Slices** to inspect its pruned 10–30 node path across `1. Surface`, `2. Middleware / Controls`, `3. Domain / Service`, and `4. Data & Security Sinks`.
-2. **Security & Trust Boundaries Mode:** Slices with `unguarded_sink_count > 0` sort first. Red dashed edges highlight `Untrusted → Sink` paths missing intrinsic controls; green edges highlight paths guarded by controls such as `auth_jwt`, `auth_rbac`, `open_root`, or `tls_strict`.
+2. **Security & Trust Boundaries Mode + Trust-Tier Triage (`network_http` / `mcp_tool` vs `local_cli`):**
+   - Use the **Trust Tier** toolbar (`All Tiers`, `Network`, `MCP`, `CLI`) and **Group by Trust Tier** toggle (`ON` by default) to separate high-exposure `network_http` / `network_grpc` / `mcp_tool` slices from expected `local_cli` config or filesystem operations.
+   - Slices with `unguarded_sink_count > 0` sort to the top within each exposure tier. Red dashed edges highlight `Untrusted → Sink` paths missing intrinsic controls; green edges highlight guarded paths (`auth_jwt`, `auth_rbac`, `open_root`, or `tls_strict`).
+   - Watch for node diagnostic pills on high-risk sinks: `missing_context` (`exec.Command` / `net.Dialer.Dial`), `missing_timeout` (`net.Dial`), and `insecure_skip_verify` (`tls.Config` with `InsecureSkipVerify: true`, which strips `tls_strict` and stays unguarded even behind auth middleware).
 3. **Reverse Blast-Radius Click:** Click any sink in the **Sinks & Blast Radius** sidebar (or click any node in Security mode) to highlight **every upstream entrypoint** that can reach that sink and flag which callers arrive unguarded.
 4. **Node & Edge Inspector:** Click any card or SVG edge to view `file:line`, active controls, connected edges, and (when `--explain` is passed) synthesize a summary via loopback Ollama or copy a `<untrusted_artifact>`-fenced zero-key MCP prompt.
 
@@ -133,4 +137,4 @@ repo=myservice mode=security slices=12 nodes=48 edges=61 explain=false
 | `Session token rejected (401)` in browser | Opened `http://127.0.0.1:<port>/` without `#token=...` | Open the exact `#token=...` URL printed by `shadesmar serve`, or paste the 64-hex token into the unlock prompt. |
 | `403 forbidden host` | Accessing via `0.0.0.0` or custom hostname | Access strictly via `http://127.0.0.1:<port>` or `http://localhost:<port>`. |
 | `[ERR_NON_LOOPBACK_OLLAMA]` (`exit 10`) | `OLLAMA_HOST` points to a non-loopback host | Unset `OLLAMA_HOST` or set `OLLAMA_HOST=http://127.0.0.1:11434`. |
-| `0 Feature Slices Found` | Repo uses custom dynamic routing or ignored directories | Map custom handler wrappers/sinks in `.shadesmar.yaml` and run `shadesmar export --repo . --json` to inspect raw warnings. |
+| `0 Feature Slices Found` | Non-Go repo, custom dynamic routing, or ignored directories | Inspect `ArchGraph.Warnings` via `shadesmar export --repo . --json` (`no_go_packages` marks non-Go directories; `cgo_degraded:<pkg>` indicates AST-only fallback for CGo packages); map custom wrappers/sinks in `.shadesmar.yaml`. |

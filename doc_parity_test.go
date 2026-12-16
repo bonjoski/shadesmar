@@ -44,9 +44,9 @@ func TestCI_DocParity(t *testing.T) {
 	if estTokens := len(llms) / 4; estTokens > 600 {
 		t.Errorf("llms.txt exceeds 600-token ceiling: estimated %d tokens (%d bytes)", estTokens, len(llms))
 	}
-	for _, cmd := range []string{"shadesmar serve", "shadesmar diff", "shadesmar export", "shadesmar explain", "shadesmar doctor", "shadesmar version"} {
+	for _, cmd := range []string{"shadesmar serve", "shadesmar diff", "shadesmar export", "shadesmar explain", "shadesmar doctor", "shadesmar version", "--trust-tier", "cgo_degraded"} {
 		if !strings.Contains(llms, cmd) {
-			t.Errorf("llms.txt missing CLI command %q", cmd)
+			t.Errorf("llms.txt missing CLI command or v0.2 token %q", cmd)
 		}
 	}
 	for _, link := range []string{
@@ -77,6 +77,11 @@ func TestCI_DocParity(t *testing.T) {
 		"Architecture",
 		"Security & Trust Boundaries",
 		"PR Diff",
+		"--trust-tier",
+		"cgo_degraded",
+		"network_http",
+		"mcp_tool",
+		"local_cli",
 		"docs/use-cases/01-interactive-feature-and-security-explorer.md",
 		"docs/use-cases/02-pr-diff-and-trust-boundary-review.md",
 		"docs/use-cases/03-coppermind-and-dustbringer-export.md",
@@ -116,9 +121,14 @@ func TestCI_DocParity(t *testing.T) {
 			}
 		}
 	}
-	for _, kind := range []string{"new_unguarded_path", "removed_control", "weakened_tls", "new_exposed_surface"} {
+	for _, kind := range []string{"new_unguarded_path", "removed_control", "weakened_tls", "new_exposed_surface", "--trust-tier"} {
 		if !strings.Contains(contents["docs/use-cases/02-pr-diff-and-trust-boundary-review.md"], kind) {
-			t.Errorf("docs/use-cases/02-pr-diff-and-trust-boundary-review.md missing canonical TrustFindingKind %q", kind)
+			t.Errorf("docs/use-cases/02-pr-diff-and-trust-boundary-review.md missing canonical token %q", kind)
+		}
+	}
+	for _, tok := range []string{"network_http", "mcp_tool", "local_cli", "cgo_degraded"} {
+		if !strings.Contains(contents["docs/use-cases/01-interactive-feature-and-security-explorer.md"], tok) {
+			t.Errorf("docs/use-cases/01-interactive-feature-and-security-explorer.md missing v0.2 token %q", tok)
 		}
 	}
 
