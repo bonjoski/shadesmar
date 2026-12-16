@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/bonjoski/shadesmar/pkg/diff"
 	"github.com/bonjoski/shadesmar/pkg/extract"
 	"github.com/bonjoski/shadesmar/pkg/extract/golang"
 	"github.com/bonjoski/shadesmar/pkg/version"
@@ -156,7 +157,7 @@ func runServe(args []string, stdout io.Writer) error {
 	}
 
 	if *diffRef != "" {
-		if err := validateGitRef(*diffRef); err != nil {
+		if err := validateCLIReference(*diffRef); err != nil {
 			return err
 		}
 	}
@@ -175,7 +176,9 @@ func runDiff(args []string, stdout io.Writer) error {
 	fs := newFlagSet("diff")
 	repo := fs.String("repo", ".", "path to local git repository")
 	base := fs.String("base", "", "base git ref to diff against (required)")
+	head := fs.String("head", "", "optional head git ref (defaults to working tree)")
 	asJSON := fs.Bool("json", false, "emit JSON output")
+	failOnUnguarded := fs.Bool("fail-on-unguarded", false, "exit with code 10 if new unguarded paths or removed controls are detected")
 	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
@@ -188,21 +191,80 @@ func runDiff(args []string, stdout io.Writer) error {
 			ExitCode: exitUsage,
 		}
 	}
-	if err := validateGitRef(*base); err != nil {
+	if err := validateCLIReference(*base); err != nil {
 		return err
+	}
+	if *head != "" {
+		if err := validateCLIReference(*head); err != nil {
+			return err
+		}
+	}
+
+	delta, err := diff.Analyze(context.Background(), diff.Options{
+		RepoPath: *repo,
+		BaseRef:  *base,
+		HeadRef:  *head,
+	})
+	if err != nil {
+		if errors.Is(err, diff.ErrInvalidGitRef) {
+			return &FixForwardError{
+				Code:     "ERR_INVALID_GIT_REF",
+				Message:  err.Error(),
+				Hint:     "provide a standard branch, tag, or commit ref without leading '-' or '.'",
+				ExitCode: exitUsage,
+			}
+		}
+		return &FixForwardError{
+			Code:     "ERR_DIFF_FAILED",
+			Message:  err.Error(),
+			Hint:     "verify --repo is a git repository and --base/--head refs exist",
+			ExitCode: exitFailClose,
+		}
 	}
 
 	if *asJSON {
-		payload := map[string]any{
-			"status":  "pending_unit_03",
-			"repo":    *repo,
-			"base":    *base,
-			"message": "diff engine wired in UNIT-03",
+		if err := writeJSON(stdout, delta); err != nil {
+			return err
 		}
-		return writeJSON(stdout, payload)
+	} else {
+		printDiffSummary(stdout, delta)
 	}
-	fmt.Fprintf(stdout, "shadesmar diff skeleton ready (repo=%s base=%s); diff engine wired in UNIT-03\n", *repo, *base)
+
+	if *failOnUnguarded && (delta.Summary.NewUnguardedPaths > 0 || delta.Summary.RemovedControlsCount > 0) {
+		return &FixForwardError{
+			Code:     "ERR_TRUST_BOUNDARY_REGRESSION",
+			Message:  fmt.Sprintf("detected %d new unguarded path(s) and %d removed control(s)", delta.Summary.NewUnguardedPaths, delta.Summary.RemovedControlsCount),
+			Hint:     "inspect findings above or run with --json for full node/edge details",
+			ExitCode: exitFailClose,
+		}
+	}
 	return nil
+}
+
+func printDiffSummary(w io.Writer, d *diff.DeltaGraph) {
+	baseShort := d.BaseCommit
+	if len(baseShort) > 12 {
+		baseShort = baseShort[:12]
+	}
+	fmt.Fprintf(w, "shadesmar diff: %s (%s [%s] -> %s)\n", d.RepoName, d.BaseRef, baseShort, d.HeadRef)
+	fmt.Fprintf(w, "files changed: %d | nodes: +%d ~%d -%d | edges: +%d ~%d -%d\n",
+		len(d.ChangedFiles),
+		d.Summary.AddedNodes, d.Summary.ModifiedNodes, d.Summary.RemovedNodes,
+		d.Summary.AddedEdges, d.Summary.ModifiedEdges, d.Summary.RemovedEdges,
+	)
+	fmt.Fprintf(w, "trust findings: %d (new_unguarded=%d, removed_controls=%d)\n",
+		d.Summary.TotalFindings, d.Summary.NewUnguardedPaths, d.Summary.RemovedControlsCount)
+	for _, f := range d.Findings {
+		loc := ""
+		if f.File != "" {
+			if f.Line > 0 {
+				loc = fmt.Sprintf(" (%s:%d)", f.File, f.Line)
+			} else {
+				loc = fmt.Sprintf(" (%s)", f.File)
+			}
+		}
+		fmt.Fprintf(w, "  [%s] %s: %s%s — %s\n", f.Severity, f.Kind, f.Title, loc, f.Detail)
+	}
 }
 
 func runExport(args []string, stdout io.Writer) error {
@@ -307,41 +369,13 @@ func probeToolVersion(name string, arg string) (string, error) {
 	return strings.TrimSpace(string(out)), nil
 }
 
-// validateGitRef enforces a strict fail-closed allowlist for git ref names to
-// prevent flag injection (e.g., --upload-pack=...) and reflog/traversal tricks.
-func validateGitRef(ref string) error {
-	if ref == "" {
+func validateCLIReference(ref string) error {
+	if err := diff.ValidateGitRef(ref); err != nil {
 		return &FixForwardError{
 			Code:     "ERR_INVALID_GIT_REF",
-			Message:  "git ref must not be empty",
-			ExitCode: exitUsage,
-		}
-	}
-	if strings.HasPrefix(ref, "-") || strings.HasPrefix(ref, ".") || strings.HasSuffix(ref, "/") || strings.HasSuffix(ref, ".") {
-		return &FixForwardError{
-			Code:     "ERR_INVALID_GIT_REF",
-			Message:  fmt.Sprintf("rejected unsafe git ref %q", ref),
+			Message:  err.Error(),
 			Hint:     "provide a standard branch, tag, or commit ref without leading '-' or '.'",
 			ExitCode: exitUsage,
-		}
-	}
-	if strings.Contains(ref, "..") || strings.Contains(ref, "//") || strings.Contains(ref, "@{") || strings.HasSuffix(ref, ".lock") {
-		return &FixForwardError{
-			Code:     "ERR_INVALID_GIT_REF",
-			Message:  fmt.Sprintf("rejected unsafe git ref %q", ref),
-			ExitCode: exitUsage,
-		}
-	}
-	for i := 0; i < len(ref); i++ {
-		c := ref[i]
-		isAlphaNum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
-		isAllowedPunct := c == '.' || c == '_' || c == '-' || c == '/' || c == '~' || c == '^'
-		if !isAlphaNum && !isAllowedPunct {
-			return &FixForwardError{
-				Code:     "ERR_INVALID_GIT_REF",
-				Message:  fmt.Sprintf("git ref %q contains disallowed character %q", ref, c),
-				ExitCode: exitUsage,
-			}
 		}
 	}
 	return nil

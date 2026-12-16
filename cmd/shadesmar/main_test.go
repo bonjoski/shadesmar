@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/bonjoski/shadesmar/pkg/diff"
 	"github.com/bonjoski/shadesmar/pkg/graph"
 	"github.com/bonjoski/shadesmar/pkg/version"
 )
@@ -160,5 +162,97 @@ func TestValidateOllamaHostAcceptsLoopbackVariants(t *testing.T) {
 		if _, err := validateOllamaHost(raw); err != nil {
 			t.Fatalf("validateOllamaHost(%q) unexpected error: %v", raw, err)
 		}
+	}
+}
+
+func TestCLIDiffRealGitRepoJSONTextAndFailFlag(t *testing.T) {
+	dir := t.TempDir()
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+		cmd.Env = append(os.Environ(),
+			"GIT_CONFIG_NOSYSTEM=1",
+			"GIT_CONFIG_GLOBAL=/dev/null",
+			"GIT_AUTHOR_NAME=Tester",
+			"GIT_AUTHOR_EMAIL=tester@example.com",
+			"GIT_COMMITTER_NAME=Tester",
+			"GIT_COMMITTER_EMAIL=tester@example.com",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, string(out))
+		}
+	}
+	runGit("init", "-b", "main")
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module example.com/clidiff\n\ngo 1.27.5\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	baseGo := `package main
+
+import "net/http"
+
+func main() {
+	http.HandleFunc("/health", health)
+}
+
+func health(w http.ResponseWriter, r *http.Request) {}
+`
+	if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte(baseGo), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", "-A")
+	runGit("commit", "--no-gpg-sign", "-m", "base")
+
+	headGo := `package main
+
+import (
+	"net/http"
+	"os/exec"
+)
+
+func main() {
+	http.HandleFunc("/health", health)
+	http.HandleFunc("/exec", runExec)
+}
+
+func health(w http.ResponseWriter, r *http.Request) {}
+func runExec(w http.ResponseWriter, r *http.Request) {
+	_ = exec.Command("id")
+}
+`
+	if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte(headGo), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var out, errBuf bytes.Buffer
+	if code := run([]string{"diff", "--repo", dir, "--base", "main", "--json"}, &out, &errBuf); code != exitOK {
+		t.Fatalf("diff json exit = %d, stderr=%q", code, errBuf.String())
+	}
+	var d diff.DeltaGraph
+	if err := json.Unmarshal(out.Bytes(), &d); err != nil {
+		t.Fatalf("unmarshal diff json: %v", err)
+	}
+	if d.SchemaVersion != diff.SchemaVersion || d.Summary.NewUnguardedPaths != 1 {
+		t.Fatalf("unexpected diff delta: schema=%q summary=%#v", d.SchemaVersion, d.Summary)
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"diff", "--repo", dir, "--base", "main"}, &out, &errBuf); code != exitOK {
+		t.Fatalf("diff text exit = %d, stderr=%q", code, errBuf.String())
+	}
+	if !strings.Contains(out.String(), "new_unguarded_path") {
+		t.Fatalf("expected new_unguarded_path in text output, got:\n%s", out.String())
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"diff", "--repo", dir, "--base", "main", "--fail-on-unguarded"}, &out, &errBuf); code != exitFailClose {
+		t.Fatalf("diff --fail-on-unguarded exit = %d, want %d (stderr=%q)", code, exitFailClose, errBuf.String())
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"diff", "--repo", dir, "--base", "nonexistent-branch"}, &out, &errBuf); code != exitFailClose {
+		t.Fatalf("diff missing ref exit = %d, want %d (stderr=%q)", code, exitFailClose, errBuf.String())
 	}
 }

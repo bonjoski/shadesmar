@@ -3,7 +3,7 @@
 > Zero-CGo local CLI and embedded `127.0.0.1:0` interactive explorer mapping Go services, CLIs, and MCP servers into 4-layer feature slices (`surface -> middleware -> domain -> sink`) with a Security & Trust-Boundary lens (`bonjoski/shadesmar`, Apache-2.0, Go 1.27+).
 
 - `shadesmar serve [--repo <dir>] [--diff <ref>] [--mode <architecture|security|diff>] [--explain]`: Launch the hardened `127.0.0.1:0` interactive 3-mode explorer.
-- `shadesmar diff [--repo <dir>] --base <ref> [--json]`: Headless feature and trust-boundary diff summary against `<ref>`.
+- `shadesmar diff [--repo <dir>] --base <ref> [--head <ref>] [--json] [--fail-on-unguarded]`: Headless feature and trust-boundary diff summary against `<ref>`.
 - `shadesmar export [--repo <dir>] [--json]`: Export canonical `ArchGraph` (`shadesmar.graph.v1`) JSON consumed by `coppermind` and `dustbringer`.
 - `shadesmar doctor [--json]`: Verify local Go toolchain, git availability, and fail-closed loopback `OLLAMA_HOST` configuration.
 - `shadesmar version`: Print the semantic version.

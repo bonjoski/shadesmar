@@ -203,8 +203,8 @@ func (r *Registry) RunAll(ctx context.Context, repoPath string, req Request) (*g
 	}
 
 	out.Normalize()
-	if err := out.Validate(); err != nil {
-		return nil, fmt.Errorf("validate merged graph: %w", err)
+	if err := out.BuildFeatureSlices(graph.SliceOptions{}); err != nil {
+		return nil, fmt.Errorf("build feature slices: %w", err)
 	}
 	return out, nil
 }
