@@ -98,6 +98,7 @@ func (e *Extractor) Extract(ctx context.Context, root *os.Root, req extract.Requ
 		return nil, err
 	}
 	if len(allowedFiles) == 0 {
+		warnings = append(warnings, "no_go_packages: no Go source files found in repository")
 		return &extract.Result{Warnings: warnings}, nil
 	}
 
@@ -106,6 +107,9 @@ func (e *Extractor) Extract(ctx context.Context, root *os.Root, req extract.Requ
 		return nil, err
 	}
 	warnings = append(warnings, loadWarnings...)
+	if len(loaded) == 0 {
+		warnings = append(warnings, "no_go_packages: no Go packages loaded")
+	}
 
 	builder := newGraphBuilder(cfg, loaded, warnings)
 	builder.run(ctx)
@@ -1024,7 +1028,7 @@ func (gb *graphBuilder) linkEntrypointTarget(entryID string, pf *parsedFile, tar
 
 func (gb *graphBuilder) linkEntrypointToDef(entryID string, def *funcDef, mws []middlewareRef) {
 	domID := "domain:" + def.key
-	controls := append(classifyControl(def.name, gb.cfg), gb.collectInlineControls(def.pf, def.decl.Body)...)
+	controls := append(filterDomainControls(classifyControl(def.name, gb.cfg)), gb.collectInlineControls(def.pf, def.decl.Body)...)
 	gb.addNode(graph.Node{
 		ID:        domID,
 		Layer:     graph.LayerDomain,
@@ -1082,10 +1086,8 @@ func (gb *graphBuilder) collectInlineControls(pf *parsedFile, body *ast.BlockStm
 			if recvType != "" {
 				sym = recvType + "." + sel
 			}
-			for _, badge := range classifyControl(sym, gb.cfg) {
-				if badge != "open_root" && badge != "tls_strict" {
-					controls = append(controls, badge)
-				}
+			for _, badge := range filterDomainControls(classifyControl(sym, gb.cfg)) {
+				controls = append(controls, badge)
 			}
 		}
 		return true
@@ -1100,7 +1102,7 @@ func (gb *graphBuilder) traceBlock(pf *parsedFile, body *ast.BlockStmt, callerID
 	ast.Inspect(body, func(n ast.Node) bool {
 		switch x := n.(type) {
 		case *ast.CompositeLit:
-			if badges, insecure, isTLS := gb.inspectTLSConfigLiteral(pf, x); isTLS {
+			if badges, insecure, isTLS := gb.inspectTLSConfigLiteral(pf, body, x); isTLS {
 				line := pf.fset.Position(x.Pos()).Line
 				sinkID := fmt.Sprintf("sink:tls:tls.Config:%s:%d", pf.relPath, line)
 				var meta map[string]string
@@ -1133,6 +1135,27 @@ func (gb *graphBuilder) traceBlock(pf *parsedFile, body *ast.BlockStmt, callerID
 		case *ast.CallExpr:
 			pkgPath, recvType, sel := gb.resolveCallSignature(pf, x)
 			if isNoisePackage(pkgPath) {
+				return true
+			}
+			if recvType == "" && pkgPath == "os" && sel == "OpenRoot" {
+				line := pf.fset.Position(x.Pos()).Line
+				ctrlID := fmt.Sprintf("control:open_root:%s:%d", pf.relPath, line)
+				gb.addNode(graph.Node{
+					ID:        ctrlID,
+					Layer:     graph.LayerMiddleware,
+					Kind:      "control",
+					Name:      "os.OpenRoot",
+					File:      pf.relPath,
+					StartLine: line,
+					EndLine:   line,
+					Controls:  []string{"open_root"},
+				})
+				gb.addEdge(graph.Edge{
+					From:     callerID,
+					To:       ctrlID,
+					Kind:     graph.EdgeCalls,
+					Controls: []string{"open_root"},
+				})
 				return true
 			}
 			var firstLit string
@@ -1176,7 +1199,7 @@ func (gb *graphBuilder) traceBlock(pf *parsedFile, body *ast.BlockStmt, callerID
 			// Follow intra-repo function/method calls to LayerDomain nodes.
 			if callee := gb.resolveCallToFuncDef(pf, x); callee != nil {
 				calleeID := "domain:" + callee.key
-				calleeControls := append(classifyControl(callee.name, gb.cfg), gb.collectInlineControls(callee.pf, callee.decl.Body)...)
+				calleeControls := append(filterDomainControls(classifyControl(callee.name, gb.cfg)), gb.collectInlineControls(callee.pf, callee.decl.Body)...)
 				gb.addNode(graph.Node{
 					ID:        calleeID,
 					Layer:     graph.LayerDomain,
@@ -1206,14 +1229,185 @@ func (gb *graphBuilder) traceBlock(pf *parsedFile, body *ast.BlockStmt, callerID
 	})
 }
 
-func (gb *graphBuilder) inspectTLSConfigLiteral(pf *parsedFile, lit *ast.CompositeLit) (badges []string, insecure bool, isTLS bool) {
-	typeName := exprTypeName(lit.Type)
-	if typeName != "tls.Config" {
+func filterDomainControls(badges []string) []string {
+	if len(badges) == 0 {
+		return nil
+	}
+	var out []string
+	for _, b := range badges {
+		if b != "open_root" && b != "tls_strict" {
+			out = append(out, b)
+		}
+	}
+	return out
+}
+
+func (gb *graphBuilder) isTLSConfigComposite(pf *parsedFile, lit *ast.CompositeLit) bool {
+	if lit == nil {
+		return false
+	}
+	if pf.types != nil {
+		if tv, ok := pf.types.Types[lit]; ok && tv.Type != nil {
+			t := types.Unalias(tv.Type)
+			for {
+				ptr, ok := t.(*types.Pointer)
+				if !ok {
+					break
+				}
+				t = types.Unalias(ptr.Elem())
+			}
+			if named, ok := t.(*types.Named); ok && named.Obj() != nil && named.Obj().Pkg() != nil {
+				return named.Obj().Pkg().Path() == "crypto/tls" && named.Obj().Name() == "Config"
+			}
+		}
+	}
+	sel, ok := lit.Type.(*ast.SelectorExpr)
+	if !ok || sel.Sel == nil || sel.Sel.Name != "Config" {
+		return false
+	}
+	id, ok := sel.X.(*ast.Ident)
+	if !ok {
+		return false
+	}
+	if pkgPath, exists := pf.imports[id.Name]; exists {
+		return pkgPath == "crypto/tls"
+	}
+	return id.Name == "tls"
+}
+
+func unwrapTLSExpr(expr ast.Expr) ast.Expr {
+	for expr != nil {
+		switch x := expr.(type) {
+		case *ast.ParenExpr:
+			expr = x.X
+		case *ast.CallExpr:
+			if len(x.Args) == 1 {
+				if id, ok := x.Fun.(*ast.Ident); ok && (id.Name == "uint16" || id.Name == "uint" || id.Name == "int") {
+					expr = x.Args[0]
+					continue
+				}
+			}
+			return expr
+		default:
+			return expr
+		}
+	}
+	return nil
+}
+
+func classifyTLSVersionExpr(expr ast.Expr) (strict, weak, isZero bool) {
+	e := unwrapTLSExpr(expr)
+	if e == nil {
+		return false, false, false
+	}
+	if lit, ok := e.(*ast.BasicLit); ok && lit.Kind == token.INT {
+		v, err := strconv.ParseUint(lit.Value, 0, 16)
+		if err != nil {
+			return false, false, false
+		}
+		switch v {
+		case 0:
+			return false, false, true
+		case 0x0303, 0x0304:
+			return true, false, false
+		case 0x0300, 0x0301, 0x0302:
+			return false, true, false
+		default:
+			return false, false, false
+		}
+	}
+	val := exprName(e)
+	switch {
+	case val == "VersionTLS12" || strings.HasSuffix(val, ".VersionTLS12") ||
+		val == "VersionTLS13" || strings.HasSuffix(val, ".VersionTLS13"):
+		return true, false, false
+	case val == "VersionSSL30" || strings.HasSuffix(val, ".VersionSSL30") ||
+		val == "VersionTLS10" || strings.HasSuffix(val, ".VersionTLS10") ||
+		val == "VersionTLS11" || strings.HasSuffix(val, ".VersionTLS11"):
+		return false, true, false
+	default:
+		return false, false, false
+	}
+}
+
+func classifyBoolLiteralExpr(expr ast.Expr) (isTrue, isFalse, isDynamic bool) {
+	e := unwrapTLSExpr(expr)
+	if id, ok := e.(*ast.Ident); ok {
+		switch id.Name {
+		case "true":
+			return true, false, false
+		case "false":
+			return false, true, false
+		}
+	}
+	return false, false, true
+}
+
+func containsCompositeLit(expr ast.Expr, target *ast.CompositeLit) bool {
+	if expr == target {
+		return true
+	}
+	if u, ok := expr.(*ast.UnaryExpr); ok && u.Op == token.AND {
+		return u.X == target
+	}
+	return false
+}
+
+func findAssignedIdentForComposite(body *ast.BlockStmt, target *ast.CompositeLit) string {
+	if body == nil || target == nil {
+		return ""
+	}
+	var bound string
+	ast.Inspect(body, func(n ast.Node) bool {
+		if bound != "" {
+			return false
+		}
+		switch s := n.(type) {
+		case *ast.AssignStmt:
+			for i, rhs := range s.Rhs {
+				if containsCompositeLit(rhs, target) && i < len(s.Lhs) {
+					if id, ok := s.Lhs[i].(*ast.Ident); ok && id.Name != "_" {
+						bound = id.Name
+						return false
+					}
+				}
+			}
+		case *ast.ValueSpec:
+			for i, val := range s.Values {
+				if containsCompositeLit(val, target) && i < len(s.Names) {
+					if s.Names[i].Name != "_" {
+						bound = s.Names[i].Name
+						return false
+					}
+				}
+			}
+		}
+		return true
+	})
+	return bound
+}
+
+func exprUsesAnyIdent(expr ast.Expr, names map[string]bool) bool {
+	e := unwrapTLSExpr(expr)
+	switch x := e.(type) {
+	case *ast.Ident:
+		return names[x.Name]
+	case *ast.StarExpr:
+		return exprUsesAnyIdent(x.X, names)
+	case *ast.UnaryExpr:
+		if x.Op == token.AND {
+			return exprUsesAnyIdent(x.X, names)
+		}
+	}
+	return false
+}
+
+func (gb *graphBuilder) inspectTLSConfigLiteral(pf *parsedFile, body *ast.BlockStmt, lit *ast.CompositeLit) (badges []string, insecure bool, isTLS bool) {
+	if !gb.isTLSConfigComposite(pf, lit) {
 		return nil, false, false
 	}
-	if pkgPath, ok := pf.imports["tls"]; ok && pkgPath != "crypto/tls" {
-		return nil, false, false
-	}
+
+	var hasStrictMin, hasWeakOrDyn, insecureTrue, insecureDynamic bool
 	for _, elt := range lit.Elts {
 		kv, ok := elt.(*ast.KeyValueExpr)
 		if !ok {
@@ -1223,22 +1417,139 @@ func (gb *graphBuilder) inspectTLSConfigLiteral(pf *parsedFile, lit *ast.Composi
 		if !ok {
 			continue
 		}
-		if k.Name == "InsecureSkipVerify" {
-			if id, ok := kv.Value.(*ast.Ident); ok && id.Name == "true" {
-				insecure = true
+		switch k.Name {
+		case "InsecureSkipVerify":
+			t, _, dyn := classifyBoolLiteralExpr(kv.Value)
+			if t {
+				insecureTrue = true
+			} else if dyn {
+				insecureDynamic = true
 			}
-		}
-		if k.Name == "MinVersion" {
-			val := exprName(kv.Value)
-			if strings.Contains(val, "VersionTLS12") || strings.Contains(val, "VersionTLS13") {
-				badges = append(badges, "tls_strict")
+		case "MinVersion":
+			strict, weak, isZero := classifyTLSVersionExpr(kv.Value)
+			if strict {
+				hasStrictMin = true
+			} else if weak || isZero {
+				hasWeakOrDyn = true
+				hasStrictMin = false
+			} else {
+				hasWeakOrDyn = true
+				hasStrictMin = false
+			}
+		case "MaxVersion":
+			strict, weak, isZero := classifyTLSVersionExpr(kv.Value)
+			if weak || (!strict && !isZero) {
+				hasWeakOrDyn = true
 			}
 		}
 	}
-	if insecure {
+
+	if body != nil {
+		boundVar := findAssignedIdentForComposite(body, lit)
+		if boundVar != "" {
+			topLevelStmts := make(map[ast.Node]bool, len(body.List))
+			for _, st := range body.List {
+				topLevelStmts[st] = true
+			}
+			aliases := map[string]bool{boundVar: true}
+			passedToExternalHelper := false
+
+			ast.Inspect(body, func(n ast.Node) bool {
+				if n == nil {
+					return false
+				}
+				if n.Pos() <= lit.Pos() {
+					return true
+				}
+				switch s := n.(type) {
+				case *ast.ValueSpec:
+					for i, val := range s.Values {
+						if exprUsesAnyIdent(val, aliases) && i < len(s.Names) && s.Names[i].Name != "_" {
+							aliases[s.Names[i].Name] = true
+						}
+					}
+				case *ast.CallExpr:
+					pkgPath, _, _ := gb.resolveCallSignature(pf, s)
+					if pkgPath != "crypto/tls" {
+						for _, arg := range s.Args {
+							if exprUsesAnyIdent(arg, aliases) {
+								passedToExternalHelper = true
+							}
+						}
+					}
+				case *ast.AssignStmt:
+					for i, rhs := range s.Rhs {
+						if exprUsesAnyIdent(rhs, aliases) && i < len(s.Lhs) {
+							if id, ok := s.Lhs[i].(*ast.Ident); ok && id.Name != "_" {
+								aliases[id.Name] = true
+							}
+						}
+					}
+					for i, lhs := range s.Lhs {
+						sel, ok := lhs.(*ast.SelectorExpr)
+						if !ok || sel.Sel == nil {
+							continue
+						}
+						id, ok := sel.X.(*ast.Ident)
+						if !ok {
+							if sel.Sel.Name == "InsecureSkipVerify" && i < len(s.Rhs) {
+								t, _, dyn := classifyBoolLiteralExpr(s.Rhs[i])
+								if t || dyn {
+									hasWeakOrDyn = true
+									hasStrictMin = false
+								}
+							}
+							continue
+						}
+						if !aliases[id.Name] {
+							continue
+						}
+						if i >= len(s.Rhs) {
+							continue
+						}
+						rhs := s.Rhs[i]
+						switch sel.Sel.Name {
+						case "InsecureSkipVerify":
+							t, _, dyn := classifyBoolLiteralExpr(rhs)
+							if t {
+								insecureTrue = true
+							} else if dyn {
+								insecureDynamic = true
+							}
+						case "MinVersion":
+							strict, weak, isZero := classifyTLSVersionExpr(rhs)
+							if weak || isZero || !strict {
+								hasWeakOrDyn = true
+								hasStrictMin = false
+							} else if topLevelStmts[s] && !hasWeakOrDyn {
+								hasStrictMin = true
+							}
+						case "MaxVersion":
+							strict, weak, isZero := classifyTLSVersionExpr(rhs)
+							if weak || (!strict && !isZero) {
+								hasWeakOrDyn = true
+							}
+						}
+					}
+				}
+				return true
+			})
+			if passedToExternalHelper {
+				hasStrictMin = false
+			}
+		}
+	}
+
+	if insecureTrue {
 		return nil, true, true
 	}
-	return badges, false, true
+	if insecureDynamic || hasWeakOrDyn {
+		return nil, false, true
+	}
+	if hasStrictMin {
+		return []string{"tls_strict"}, false, true
+	}
+	return nil, false, true
 }
 
 func (gb *graphBuilder) resolveCallSignature(pf *parsedFile, call *ast.CallExpr) (pkgPath, recvType, sel string) {

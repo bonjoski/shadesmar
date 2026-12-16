@@ -590,3 +590,58 @@ func adminQueryHandler(w http.ResponseWriter, r *http.Request) {
 		t.Fatalf("expected unguarded /public and guarded /admin slices, got public=%t admin=%t", sawPublicUnguarded, sawAdminGuarded)
 	}
 }
+
+func TestCLISubcommandHelpAndNoGoPackagesDiagnostic(t *testing.T) {
+	subcommands := []string{"serve", "diff", "export", "explain", "doctor"}
+	flags := []string{"-h", "--help"}
+
+	for _, sub := range subcommands {
+		for _, fl := range flags {
+			var out, errBuf bytes.Buffer
+			code := run([]string{sub, fl}, &out, &errBuf)
+			if code != exitOK {
+				t.Fatalf("%s %s exit = %d, want %d (stderr=%q)", sub, fl, code, exitOK, errBuf.String())
+			}
+			if errBuf.Len() != 0 {
+				t.Fatalf("%s %s wrote unexpected stderr: %q", sub, fl, errBuf.String())
+			}
+			if !strings.Contains(out.String(), "shadesmar "+sub) {
+				t.Fatalf("%s %s stdout missing subcommand usage: %q", sub, fl, out.String())
+			}
+		}
+	}
+
+	// Invalid flags must still fail closed with exitUsage and ERR_INVALID_FLAGS.
+	var out, errBuf bytes.Buffer
+	if code := run([]string{"export", "--no-such-flag"}, &out, &errBuf); code != exitUsage {
+		t.Fatalf("export --no-such-flag exit = %d, want %d", code, exitUsage)
+	}
+	if !strings.Contains(errBuf.String(), "ERR_INVALID_FLAGS") {
+		t.Fatalf("expected ERR_INVALID_FLAGS in stderr, got %q", errBuf.String())
+	}
+
+	// Non-Go repo emits structured no_go_packages warning while exiting 0 cleanly.
+	nonGoDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(nonGoDir, "README.md"), []byte("# docs only\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"export", "--repo", nonGoDir, "--json"}, &out, &errBuf); code != exitOK {
+		t.Fatalf("export on non-Go repo exit = %d, stderr=%q", code, errBuf.String())
+	}
+	var g graph.ArchGraph
+	if err := json.Unmarshal(out.Bytes(), &g); err != nil {
+		t.Fatalf("decode export json: %v", err)
+	}
+	var sawNoGo bool
+	for _, w := range g.Warnings {
+		if strings.Contains(w, "no_go_packages") {
+			sawNoGo = true
+			break
+		}
+	}
+	if !sawNoGo {
+		t.Fatalf("expected no_go_packages warning for non-Go repo, got %v", g.Warnings)
+	}
+}

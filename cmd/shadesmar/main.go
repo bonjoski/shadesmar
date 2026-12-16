@@ -133,9 +133,23 @@ func newFlagSet(name string) *flag.FlagSet {
 	return fs
 }
 
-func parseFlags(fs *flag.FlagSet, args []string) error {
+func printSubcommandUsage(fs *flag.FlagSet, w io.Writer) {
+	if w == nil {
+		w = os.Stdout
+	}
+	fmt.Fprintf(w, "Usage:\n  shadesmar %s [flags]\n\nFlags:\n", fs.Name())
+	fs.SetOutput(w)
+	fs.PrintDefaults()
+	fs.SetOutput(io.Discard)
+}
+
+func parseFlags(fs *flag.FlagSet, args []string, stdout io.Writer) (helpShown bool, err error) {
 	if err := fs.Parse(args); err != nil {
-		return &FixForwardError{
+		if errors.Is(err, flag.ErrHelp) {
+			printSubcommandUsage(fs, stdout)
+			return true, nil
+		}
+		return false, &FixForwardError{
 			Code:     "ERR_INVALID_FLAGS",
 			Message:  err.Error(),
 			Hint:     fmt.Sprintf("run 'shadesmar %s -h' or 'shadesmar help'", fs.Name()),
@@ -143,13 +157,13 @@ func parseFlags(fs *flag.FlagSet, args []string) error {
 		}
 	}
 	if fs.NArg() > 0 {
-		return &FixForwardError{
+		return false, &FixForwardError{
 			Code:     "ERR_UNEXPECTED_ARGS",
 			Message:  fmt.Sprintf("unexpected positional arguments: %v", fs.Args()),
 			ExitCode: exitUsage,
 		}
 	}
-	return nil
+	return false, nil
 }
 
 func runServe(ctx context.Context, args []string, stdout io.Writer) error {
@@ -164,8 +178,10 @@ func runServe(ctx context.Context, args []string, stdout io.Writer) error {
 	explainFlag := fs.Bool("explain", false, "enable optional loopback explainer")
 	explainProvider := fs.String("explain-provider", string(explain.ProviderAuto), "explainer provider when --explain is set (auto|ollama|mcp)")
 	ollamaModel := fs.String("ollama-model", "", "optional Ollama model name when --explain is set")
-	if err := parseFlags(fs, args); err != nil {
+	if helpShown, err := parseFlags(fs, args, stdout); err != nil {
 		return err
+	} else if helpShown {
+		return nil
 	}
 
 	switch *mode {
@@ -292,8 +308,10 @@ func runDiff(args []string, stdout io.Writer) error {
 	head := fs.String("head", "", "optional head git ref (defaults to working tree)")
 	asJSON := fs.Bool("json", false, "emit JSON output")
 	failOnUnguarded := fs.Bool("fail-on-unguarded", false, "exit with code 10 if new unguarded paths or removed controls are detected")
-	if err := parseFlags(fs, args); err != nil {
+	if helpShown, err := parseFlags(fs, args, stdout); err != nil {
 		return err
+	} else if helpShown {
+		return nil
 	}
 
 	if strings.TrimSpace(*base) == "" {
@@ -398,7 +416,20 @@ func extractGraph(ctx context.Context, repo string) (*graph.ArchGraph, error) {
 			ExitCode: exitFailClose,
 		}
 	}
+	if len(g.Nodes) == 0 && !hasWarningPrefix(g.Warnings, "no_go_packages") {
+		g.Warnings = append(g.Warnings, "no_go_packages: no Go module or .go source files detected")
+		g.Normalize()
+	}
 	return g, nil
+}
+
+func hasWarningPrefix(warnings []string, prefix string) bool {
+	for _, w := range warnings {
+		if strings.HasPrefix(w, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 func runExport(ctx context.Context, args []string, stdout io.Writer) error {
@@ -409,8 +440,10 @@ func runExport(ctx context.Context, args []string, stdout io.Writer) error {
 	repo := fs.String("repo", ".", "path to local git repository")
 	asJSON := fs.Bool("json", true, "emit canonical ArchGraph JSON")
 	compact := fs.Bool("compact", false, "emit compact single-line JSON (useful for piping into coppermind)")
-	if err := parseFlags(fs, args); err != nil {
+	if helpShown, err := parseFlags(fs, args, stdout); err != nil {
 		return err
+	} else if helpShown {
+		return nil
 	}
 	if !*asJSON {
 		return &FixForwardError{
@@ -448,8 +481,10 @@ func runExplain(ctx context.Context, args []string, stdin io.Reader, stdout io.W
 	submit := fs.String("submit", "", "submit host-evaluated MCP JSON response from file or '-' for stdin")
 	bundlePath := fs.String("bundle", "", "optional prepare JSON file emitted by 'shadesmar explain --prepare --json'")
 	asJSON := fs.Bool("json", false, "emit JSON output")
-	if err := parseFlags(fs, args); err != nil {
+	if helpShown, err := parseFlags(fs, args, stdout); err != nil {
 		return err
+	} else if helpShown {
+		return nil
 	}
 
 	if *submit != "" {
@@ -706,8 +741,10 @@ type doctorReport struct {
 func runDoctor(args []string, stdout io.Writer) error {
 	fs := newFlagSet("doctor")
 	asJSON := fs.Bool("json", false, "emit JSON report")
-	if err := parseFlags(fs, args); err != nil {
+	if helpShown, err := parseFlags(fs, args, stdout); err != nil {
 		return err
+	} else if helpShown {
+		return nil
 	}
 
 	ollamaHost, err := validateOllamaHost(os.Getenv("OLLAMA_HOST"))

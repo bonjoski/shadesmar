@@ -76,17 +76,33 @@ func matchRulePattern(pattern, target string) bool {
 func classifyControl(symbol string, cfg Config) []string {
 	var badges []string
 	lower := strings.ToLower(symbol)
+	base := lower
+	if idx := strings.LastIndex(lower, "."); idx >= 0 {
+		base = lower[idx+1:]
+	}
 
-	switch {
-	case strings.Contains(lower, "jwt"):
+	if strings.Contains(lower, "jwt") || strings.Contains(lower, "checkbearer") || strings.Contains(lower, "bearerauth") {
 		badges = append(badges, "auth_jwt")
-	case strings.Contains(lower, "rbac") || strings.Contains(lower, "requireadmin") || strings.Contains(lower, "requirerole"):
-		badges = append(badges, "auth_rbac")
-	case strings.Contains(lower, "requireauth") || strings.Contains(lower, "withauth") || strings.Contains(lower, "authn") || strings.Contains(lower, "authz") || strings.Contains(lower, "authmiddleware"):
+	}
+	if strings.Contains(lower, "rbac") ||
+		strings.Contains(lower, "requireadmin") ||
+		strings.Contains(lower, "requirerole") ||
+		strings.Contains(lower, "requireauth") ||
+		strings.Contains(lower, "withauth") ||
+		strings.Contains(lower, "authn") ||
+		strings.Contains(lower, "authz") ||
+		strings.Contains(lower, "authmiddleware") ||
+		strings.Contains(lower, "securitymiddleware") ||
+		strings.HasPrefix(base, "authorize") {
 		badges = append(badges, "auth_rbac")
 	}
 
-	if strings.Contains(lower, "validate") || strings.Contains(lower, "sanitize") || strings.Contains(lower, "allowlist") {
+	if strings.Contains(lower, "validate") ||
+		strings.Contains(lower, "sanitize") ||
+		strings.Contains(lower, "allowlist") ||
+		strings.Contains(lower, "shouldblock") ||
+		strings.HasPrefix(base, "issafe") ||
+		strings.HasPrefix(base, "verify") {
 		badges = append(badges, "input_validation")
 	}
 	if strings.Contains(lower, "ratelimit") || strings.Contains(lower, "rate_limit") || strings.Contains(lower, "throttle") {
@@ -200,15 +216,15 @@ func classifySink(pkgPath, recvType, sel, firstLit string, hasFirstLit bool, cfg
 	}
 
 	// 2. Exec / Shell sinks.
-	if pkgPath == "os/exec" && (sel == "Command" || sel == "CommandContext") {
+	if recvType == "" && pkgPath == "os/exec" && (sel == "Command" || sel == "CommandContext") {
 		return graph.SinkExec, nil, true
 	}
-	if pkgPath == "syscall" && (sel == "Exec" || sel == "ForkExec") {
+	if recvType == "" && pkgPath == "syscall" && (sel == "Exec" || sel == "ForkExec") {
 		return graph.SinkExec, nil, true
 	}
 
 	// 3. Secrets / Env sinks.
-	if pkgPath == "os" {
+	if recvType == "" && pkgPath == "os" {
 		if sel == "Environ" {
 			return graph.SinkSecret, nil, true
 		}
@@ -217,31 +233,31 @@ func classifySink(pkgPath, recvType, sel, firstLit string, hasFirstLit bool, cfg
 		}
 	}
 
-	// 4. Filesystem sinks (auto-tagging os.Root / os.OpenRoot with open_root).
-	if (pkgPath == "os" && sel == "OpenRoot") || strings.Contains(recvType, "os.Root") || recvType == "*Root" || recvType == "Root" {
+	// 4. Filesystem sinks (auto-tagging *os.Root calls with open_root).
+	if recvType == "os.Root" || recvType == "*os.Root" || recvType == "*Root" || recvType == "Root" {
 		switch sel {
-		case "OpenRoot", "Open", "OpenFile", "Create", "Remove", "RemoveAll", "Mkdir", "MkdirAll", "Rename", "Stat", "Lstat":
+		case "Open", "OpenFile", "Create", "Remove", "RemoveAll", "Mkdir", "MkdirAll", "Rename", "Stat", "Lstat":
 			return graph.SinkFS, []string{"open_root"}, true
 		}
 	}
-	if pkgPath == "os" {
+	if recvType == "" && pkgPath == "os" {
 		switch sel {
 		case "Open", "OpenFile", "ReadFile", "WriteFile", "Create", "CreateTemp", "Remove", "RemoveAll", "Rename", "Mkdir", "MkdirAll":
 			return graph.SinkFS, nil, true
 		}
 	}
-	if pkgPath == "io/ioutil" && (sel == "ReadFile" || sel == "WriteFile") {
+	if recvType == "" && pkgPath == "io/ioutil" && (sel == "ReadFile" || sel == "WriteFile") {
 		return graph.SinkFS, nil, true
 	}
 
 	// 5. Outbound HTTP / SSRF sinks.
-	if pkgPath == "net/http" && (sel == "Get" || sel == "Post" || sel == "PostForm" || sel == "Head" || sel == "NewRequest" || sel == "NewRequestWithContext") {
+	if recvType == "" && pkgPath == "net/http" && (sel == "Get" || sel == "Post" || sel == "PostForm" || sel == "Head" || sel == "NewRequest" || sel == "NewRequestWithContext") {
 		return graph.SinkSSRF, nil, true
 	}
 	if strings.Contains(recvType, "http.Client") && (sel == "Do" || sel == "Get" || sel == "Post" || sel == "PostForm" || sel == "Head") {
 		return graph.SinkSSRF, nil, true
 	}
-	if pkgPath == "net" && (sel == "Dial" || sel == "DialTimeout") {
+	if recvType == "" && pkgPath == "net" && (sel == "Dial" || sel == "DialTimeout") {
 		return graph.SinkSSRF, nil, true
 	}
 	if strings.Contains(recvType, "net.Dialer") && (sel == "Dial" || sel == "DialContext") {
@@ -249,7 +265,10 @@ func classifySink(pkgPath, recvType, sel, firstLit string, hasFirstLit bool, cfg
 	}
 
 	// 6. Crypto / TLS sinks.
-	if pkgPath == "crypto/tls" && (sel == "Dial" || sel == "DialWithDialer" || sel == "Client" || sel == "Server" || sel == "Listen") {
+	if recvType == "" && pkgPath == "crypto/tls" && (sel == "Dial" || sel == "DialWithDialer" || sel == "Client" || sel == "Server" || sel == "Listen") {
+		return graph.SinkTLS, nil, true
+	}
+	if strings.Contains(recvType, "tls.Dialer") && (sel == "Dial" || sel == "DialContext") {
 		return graph.SinkTLS, nil, true
 	}
 

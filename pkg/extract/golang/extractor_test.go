@@ -514,3 +514,367 @@ func handleSecret(name string) {
 		t.Fatalf("expected root.MkdirAll to be classified as SinkFS with open_root control")
 	}
 }
+
+func TestUnit01ReceiverAwareSSRFAndOpenRootControl(t *testing.T) {
+	dir := t.TempDir()
+	writeFixtureFile(t, dir, "go.mod", "module example.com/unit01\n\ngo 1.27.5\n")
+	writeFixtureFile(t, dir, "main.go", `package main
+
+import (
+	"net/http"
+	"net/url"
+	"os"
+	"os/exec"
+)
+
+func main() {
+	http.HandleFunc("/headers", handleHeaders)
+	http.HandleFunc("/outbound", handleOutbound)
+	http.HandleFunc("/root-only", handleRootOnly)
+	http.HandleFunc("/root-and-exec", handleRootAndExec)
+}
+
+func handleHeaders(w http.ResponseWriter, r *http.Request) {
+	_ = r.Header.Get("Authorization")
+	_ = r.Header.Get("Origin")
+	q := url.Values{}
+	_ = q.Get("redirect")
+}
+
+func handleOutbound(w http.ResponseWriter, r *http.Request) {
+	_, _ = http.Get("https://example.com/health")
+	c := &http.Client{}
+	req, _ := http.NewRequest(http.MethodGet, "https://example.com/items", nil)
+	_, _ = c.Do(req)
+}
+
+func handleRootOnly(w http.ResponseWriter, r *http.Request) {
+	root, _ := os.OpenRoot(".")
+	if root != nil {
+		defer root.Close()
+	}
+}
+
+func handleRootAndExec(w http.ResponseWriter, r *http.Request) {
+	root, _ := os.OpenRoot(".")
+	if root != nil {
+		defer root.Close()
+		_, _ = root.Open("config.json")
+	}
+	_ = exec.Command("uname")
+}
+`)
+
+	g := runExtract(t, dir, extract.Request{})
+
+	var ssrfCount, openRootControlCount, openRootSinkCount int
+	var headersUnguarded, outboundSSRF, rootOnlyUnguarded, rootExecUnguarded int
+	for _, n := range g.Nodes {
+		if n.Layer == graph.LayerSink && n.SinkClass == graph.SinkSSRF {
+			ssrfCount++
+		}
+		if n.Layer == graph.LayerMiddleware && n.Kind == "control" && n.Name == "os.OpenRoot" {
+			openRootControlCount++
+		}
+		if n.Layer == graph.LayerSink && n.SinkClass == graph.SinkFS && strings.Contains(n.Name, "OpenRoot") {
+			openRootSinkCount++
+		}
+	}
+	for _, sl := range g.Slices {
+		switch {
+		case strings.Contains(sl.Entrypoint.Name, "/headers"):
+			headersUnguarded = sl.UnguardedSinkCount
+		case strings.Contains(sl.Entrypoint.Name, "/outbound"):
+			for _, n := range sl.Nodes {
+				if n.Layer == graph.LayerSink && n.SinkClass == graph.SinkSSRF {
+					outboundSSRF++
+				}
+			}
+		case strings.Contains(sl.Entrypoint.Name, "/root-only"):
+			rootOnlyUnguarded = sl.UnguardedSinkCount
+		case strings.Contains(sl.Entrypoint.Name, "/root-and-exec"):
+			rootExecUnguarded = sl.UnguardedSinkCount
+		}
+	}
+
+	if openRootControlCount < 2 {
+		t.Fatalf("expected os.OpenRoot control nodes, got %d", openRootControlCount)
+	}
+	if openRootSinkCount != 0 {
+		t.Fatalf("expected 0 SinkFS nodes for os.OpenRoot itself, got %d", openRootSinkCount)
+	}
+	if headersUnguarded != 0 {
+		t.Fatalf("expected 0 unguarded sinks on /headers (r.Header.Get / url.Values.Get), got %d", headersUnguarded)
+	}
+	if outboundSSRF != 3 || ssrfCount != 3 {
+		t.Fatalf("expected 3 real outbound SSRF sinks (http.Get, NewRequest, Client.Do), got slice=%d total=%d", outboundSSRF, ssrfCount)
+	}
+	if rootOnlyUnguarded != 0 {
+		t.Fatalf("expected 0 unguarded sinks on /root-only, got %d", rootOnlyUnguarded)
+	}
+	if rootExecUnguarded != 1 {
+		t.Fatalf("expected 1 unguarded exec sink on /root-and-exec (open_root must not guard exec.Command), got %d", rootExecUnguarded)
+	}
+}
+
+func TestUnit01TLSStrictFailClosedAndControls(t *testing.T) {
+	dir := t.TempDir()
+	writeFixtureFile(t, dir, "go.mod", "module example.com/tlsstrict\n\ngo 1.27.5\n")
+	writeFixtureFile(t, dir, "main.go", `package main
+
+import (
+	mytls "crypto/tls"
+	"net/http"
+)
+
+func main() {
+	http.HandleFunc("/strict", handleStrict)
+	http.HandleFunc("/spoof-lit", handleSpoofLit)
+	http.HandleFunc("/spoof-mut", handleSpoofMut)
+	http.HandleFunc("/dynamic", handleDynamic)
+}
+
+func handleStrict(w http.ResponseWriter, r *http.Request) {
+	_ = &mytls.Config{
+		MinVersion:         mytls.VersionTLS13,
+		InsecureSkipVerify: false,
+	}
+}
+
+func handleSpoofLit(w http.ResponseWriter, r *http.Request) {
+	_ = &mytls.Config{
+		MinVersion:         mytls.VersionTLS13,
+		InsecureSkipVerify: true,
+	}
+}
+
+func handleSpoofMut(w http.ResponseWriter, r *http.Request) {
+	cfg := &mytls.Config{
+		MinVersion: mytls.VersionTLS13,
+	}
+	cfg.InsecureSkipVerify = true
+	_ = cfg
+}
+
+func handleDynamic(w http.ResponseWriter, r *http.Request) {
+	skip := r.Header.Get("X-Skip") == "1"
+	_ = &mytls.Config{
+		MinVersion:         mytls.VersionTLS13,
+		InsecureSkipVerify: skip,
+	}
+}
+`)
+
+	g := runExtract(t, dir, extract.Request{})
+
+	slicePosture := make(map[string]struct {
+		unguarded int
+		hasStrict bool
+		insecure  bool
+	})
+	for _, sl := range g.Slices {
+		var hasStrict, insecure bool
+		for _, n := range sl.Nodes {
+			if n.Layer == graph.LayerSink && n.SinkClass == graph.SinkTLS {
+				if slices.Contains(n.Controls, "tls_strict") {
+					hasStrict = true
+				}
+				if n.Metadata["insecure_skip_verify"] == "true" {
+					insecure = true
+				}
+			}
+		}
+		slicePosture[sl.Entrypoint.Name] = struct {
+			unguarded int
+			hasStrict bool
+			insecure  bool
+		}{unguarded: sl.UnguardedSinkCount, hasStrict: hasStrict, insecure: insecure}
+	}
+
+	strict, ok := slicePosture["/strict"]
+	if !ok || !strict.hasStrict || strict.insecure || strict.unguarded != 0 {
+		t.Fatalf("unexpected /strict posture (ok=%t): %+v", ok, strict)
+	}
+	spoofLit, ok := slicePosture["/spoof-lit"]
+	if !ok || spoofLit.hasStrict || !spoofLit.insecure || spoofLit.unguarded != 1 {
+		t.Fatalf("expected /spoof-lit to fail closed without tls_strict (ok=%t): %+v", ok, spoofLit)
+	}
+	spoofMut, ok := slicePosture["/spoof-mut"]
+	if !ok || spoofMut.hasStrict || !spoofMut.insecure || spoofMut.unguarded != 1 {
+		t.Fatalf("expected /spoof-mut to fail closed on subsequent mutation (ok=%t): %+v", ok, spoofMut)
+	}
+	dyn, ok := slicePosture["/dynamic"]
+	if !ok || dyn.hasStrict || dyn.unguarded != 1 {
+		t.Fatalf("expected /dynamic InsecureSkipVerify to omit tls_strict and stay unguarded (ok=%t): %+v", ok, dyn)
+	}
+}
+
+func TestUnit01TLSFailClosedAdversarialCasesAndDialer(t *testing.T) {
+	dir := t.TempDir()
+	writeFixtureFile(t, dir, "go.mod", "module example.com/tlsadv\n\ngo 1.27.5\n")
+	writeFixtureFile(t, dir, "main.go", `package main
+
+import (
+	"crypto/tls"
+	"net/http"
+	"os/exec"
+)
+
+func disableVerify(c *tls.Config) {
+	c.InsecureSkipVerify = true
+}
+
+func handleOpenRootAndExec(w http.ResponseWriter, r *http.Request) {
+	_ = exec.Command("uname")
+}
+
+func main() {
+	http.HandleFunc("/cond-min", func(w http.ResponseWriter, r *http.Request) {
+		cfg := &tls.Config{}
+		if r.Header.Get("X-Strict") == "1" {
+			cfg.MinVersion = tls.VersionTLS13
+		}
+		_ = cfg
+	})
+	http.HandleFunc("/alias-mut", func(w http.ResponseWriter, r *http.Request) {
+		cfg := &tls.Config{MinVersion: tls.VersionTLS13}
+		alias := cfg
+		alias.InsecureSkipVerify = true
+		_ = alias
+	})
+	http.HandleFunc("/helper-mut", func(w http.ResponseWriter, r *http.Request) {
+		cfg := &tls.Config{MinVersion: tls.VersionTLS13}
+		disableVerify(cfg)
+	})
+	http.HandleFunc("/max-ssl30", func(w http.ResponseWriter, r *http.Request) {
+		_ = &tls.Config{
+			MinVersion: tls.VersionTLS13,
+			MaxVersion: tls.VersionSSL30,
+		}
+	})
+	http.HandleFunc("/max-zero-ok", func(w http.ResponseWriter, r *http.Request) {
+		_ = &tls.Config{
+			MinVersion: tls.VersionTLS13,
+			MaxVersion: 0,
+		}
+	})
+	http.HandleFunc("/tls-dialer", func(w http.ResponseWriter, r *http.Request) {
+		d := &tls.Dialer{}
+		_, _ = d.Dial("tcp", "example.com:443")
+	})
+	http.HandleFunc("/openroot-name-exec", handleOpenRootAndExec)
+}
+`)
+
+	g := runExtract(t, dir, extract.Request{})
+	byRoute := make(map[string]graph.FeatureSlice)
+	for _, sl := range g.Slices {
+		byRoute[sl.Entrypoint.Name] = sl
+	}
+
+	assertNoStrict := func(route string) {
+		t.Helper()
+		sl, ok := byRoute[route]
+		if !ok {
+			t.Fatalf("missing slice %s", route)
+		}
+		if sl.UnguardedSinkCount != 1 {
+			t.Fatalf("%s expected UnguardedSinkCount=1, got %d", route, sl.UnguardedSinkCount)
+		}
+		for _, n := range sl.Nodes {
+			if n.Layer == graph.LayerSink && n.SinkClass == graph.SinkTLS && slices.Contains(n.Controls, "tls_strict") {
+				t.Fatalf("%s must NOT carry tls_strict", route)
+			}
+		}
+	}
+
+	assertNoStrict("/cond-min")
+	assertNoStrict("/alias-mut")
+	assertNoStrict("/helper-mut")
+	assertNoStrict("/max-ssl30")
+
+	if sl, ok := byRoute["/max-zero-ok"]; !ok || sl.UnguardedSinkCount != 0 {
+		t.Fatalf("/max-zero-ok expected guarded (MaxVersion: 0 is valid TLS 1.3), ok=%t got=%d", ok, sl.UnguardedSinkCount)
+	}
+	if sl, ok := byRoute["/tls-dialer"]; !ok || sl.UnguardedSinkCount != 1 {
+		t.Fatalf("/tls-dialer expected 1 unguarded SinkTLS, ok=%t got=%d", ok, sl.UnguardedSinkCount)
+	}
+	if sl, ok := byRoute["/openroot-name-exec"]; !ok || sl.UnguardedSinkCount != 1 {
+		t.Fatalf("/openroot-name-exec must NOT inherit open_root onto exec.Command, ok=%t got=%d", ok, sl.UnguardedSinkCount)
+	}
+}
+
+func TestUnit01ExpandedClassifyControlAndNoGoPackages(t *testing.T) {
+	dir := t.TempDir()
+	writeFixtureFile(t, dir, "go.mod", "module example.com/ctrls\n\ngo 1.27.5\n")
+	writeFixtureFile(t, dir, "main.go", `package main
+
+import (
+	"net/http"
+	"os/exec"
+)
+
+func authorizeAdmin()         {}
+func checkBearerAuth()        {}
+func bearerAuthMiddleware()   {}
+func securityMiddleware()     {}
+func isSafePath(p string)     {}
+func verifySignature()        {}
+func shouldBlock() bool       { return false }
+
+func main() {
+	http.HandleFunc("/a", func(w http.ResponseWriter, r *http.Request) {
+		authorizeAdmin()
+		_ = exec.Command("id")
+	})
+	http.HandleFunc("/b", func(w http.ResponseWriter, r *http.Request) {
+		checkBearerAuth()
+		_ = exec.Command("id")
+	})
+	http.HandleFunc("/c", func(w http.ResponseWriter, r *http.Request) {
+		bearerAuthMiddleware()
+		_ = exec.Command("id")
+	})
+	http.HandleFunc("/d", func(w http.ResponseWriter, r *http.Request) {
+		securityMiddleware()
+		_ = exec.Command("id")
+	})
+	http.HandleFunc("/e", func(w http.ResponseWriter, r *http.Request) {
+		isSafePath("x")
+		_ = exec.Command("id")
+	})
+	http.HandleFunc("/f", func(w http.ResponseWriter, r *http.Request) {
+		verifySignature()
+		_ = exec.Command("id")
+	})
+	http.HandleFunc("/g", func(w http.ResponseWriter, r *http.Request) {
+		_ = shouldBlock()
+		_ = exec.Command("id")
+	})
+}
+`)
+
+	g := runExtract(t, dir, extract.Request{})
+	for _, sl := range g.Slices {
+		if sl.UnguardedSinkCount != 0 {
+			t.Fatalf("expected slice %s to be guarded by expanded control heuristics, got unguarded=%d",
+				sl.Entrypoint.Name, sl.UnguardedSinkCount)
+		}
+	}
+
+	// Verify no_go_packages diagnostic for go.mod-only repository.
+	onlyMod := t.TempDir()
+	writeFixtureFile(t, onlyMod, "go.mod", "module example.com/empty\n\ngo 1.27.5\n")
+	gEmpty := runExtract(t, onlyMod, extract.Request{})
+	var hasWarn bool
+	for _, w := range gEmpty.Warnings {
+		if strings.Contains(w, "no_go_packages") {
+			hasWarn = true
+			break
+		}
+	}
+	if !hasWarn {
+		t.Fatalf("expected no_go_packages warning for go.mod-only dir, got %v", gEmpty.Warnings)
+	}
+}
+
