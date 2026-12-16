@@ -15,6 +15,7 @@
     selectedNodeId: '',
     selectedEdgeKey: '',
     blastRadius: null,
+    explanations: new Map(),
     nodeCardMap: new Map(),
     edgeList: [],
   };
@@ -135,6 +136,60 @@
       throw new Error('Request failed: ' + resp.status);
     }
     return resp.json();
+  }
+
+  async function apiPost(path, payload) {
+    const resp = await fetch(path, {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: {
+        'X-Shadesmar-Token': state.token,
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      },
+      body: JSON.stringify(payload),
+    });
+    const data = await resp.json().catch(() => null);
+    if (!resp.ok) {
+      const msg = (data && data.error) ? data.error : ('Request failed: ' + resp.status);
+      const err = new Error(msg);
+      err.status = resp.status;
+      throw err;
+    }
+    return data;
+  }
+
+  async function requestNodeExplanation(nodeId, provider) {
+    state.explanations.set(nodeId, { loading: true });
+    renderInspector();
+    try {
+      const params = new URLSearchParams({ id: nodeId });
+      if (provider) params.set('provider', provider);
+      if (state.activeSliceId) params.set('slice', state.activeSliceId);
+      const data = await apiGet('/api/explain?' + params.toString());
+      state.explanations.set(nodeId, { loading: false, data: data });
+      announce('Loaded node explanation.');
+    } catch (err) {
+      state.explanations.set(nodeId, { loading: false, error: err.message });
+      announce('Node explanation failed: ' + err.message);
+    }
+    renderInspector();
+  }
+
+  async function submitMCPExplanation(nodeId, ticket, rawJsonText) {
+    const existing = state.explanations.get(nodeId) || {};
+    state.explanations.set(nodeId, { ...existing, submitting: true, submitError: '' });
+    renderInspector();
+    try {
+      const parsed = JSON.parse(rawJsonText);
+      const data = await apiPost('/api/explain/submit', { ticket: ticket, response: parsed });
+      state.explanations.set(nodeId, { loading: false, data: data });
+      announce('Zero-key explanation synthesized.');
+    } catch (err) {
+      state.explanations.set(nodeId, { ...existing, submitting: false, submitError: err.message });
+      announce('Zero-key submit failed: ' + err.message);
+    }
+    renderInspector();
   }
 
   function showTokenGate(message) {
@@ -946,7 +1001,121 @@
       sections.push(edgeSec);
     }
 
+    if (state.meta && state.meta.explain_enabled) {
+      sections.push(buildExplainSection(node));
+    }
+
     dom.inspectorBody.replaceChildren(...sections);
+  }
+
+  function buildExplainSection(node) {
+    const expSec = el('div', 'inspector-section');
+    expSec.appendChild(el('h3', '', 'Node Explainer (--explain)'));
+
+    const actions = el('div', 'explain-actions');
+    const autoBtn = el('button', 'btn-secondary', 'Synthesize Summary');
+    autoBtn.type = 'button';
+    autoBtn.addEventListener('click', () => requestNodeExplanation(node.id, 'auto'));
+
+    const mcpBtn = el('button', 'btn-secondary', 'Prepare Zero-Key MCP');
+    mcpBtn.type = 'button';
+    mcpBtn.addEventListener('click', () => requestNodeExplanation(node.id, 'mcp'));
+
+    actions.appendChild(autoBtn);
+    actions.appendChild(mcpBtn);
+    expSec.appendChild(actions);
+
+    const entry = state.explanations.get(node.id);
+    if (!entry) {
+      expSec.appendChild(el('p', 'inspector-kv', 'Runs loopback Ollama or zero-key <untrusted_artifact> MCP synthesis.'));
+      return expSec;
+    }
+    if (entry.loading) {
+      expSec.appendChild(el('p', 'inspector-kv', 'Synthesizing node explanation...'));
+      return expSec;
+    }
+    if (entry.error) {
+      expSec.appendChild(el('p', 'explain-error', entry.error));
+      return expSec;
+    }
+
+    const exp = entry.data;
+    if (!exp) {
+      return expSec;
+    }
+
+    const metaRow = el('div', 'badge-row');
+    metaRow.appendChild(pill(exp.provider || 'explainer', 'pill-muted'));
+    if (exp.model) metaRow.appendChild(pill(exp.model, 'pill-muted'));
+    if (exp.security_posture) {
+      const pClass = exp.security_posture === 'unguarded' ? 'pill-danger' : (exp.security_posture === 'guarded' ? 'pill-safe' : 'pill-warn');
+      metaRow.appendChild(pill(exp.security_posture, pClass));
+    }
+    if (exp.untrusted_fenced) {
+      metaRow.appendChild(pill('fenced', 'pill-safe'));
+    }
+    expSec.appendChild(metaRow);
+
+    if (exp.summary) {
+      expSec.appendChild(el('p', 'explain-summary', exp.summary));
+    }
+
+    if (Array.isArray(exp.trust_boundary_notes) && exp.trust_boundary_notes.length > 0) {
+      expSec.appendChild(el('p', 'inspector-kv', 'Trust Boundary Notes:'));
+      const ul = el('ul', 'diff-list');
+      for (const note of exp.trust_boundary_notes) {
+        ul.appendChild(el('li', '', note));
+      }
+      expSec.appendChild(ul);
+    }
+
+    if (Array.isArray(exp.recommended_controls) && exp.recommended_controls.length > 0) {
+      expSec.appendChild(el('p', 'inspector-kv', 'Recommended Controls:'));
+      const ul = el('ul', 'diff-list');
+      for (const ctrl of exp.recommended_controls) {
+        ul.appendChild(el('li', '', ctrl));
+      }
+      expSec.appendChild(ul);
+    }
+
+    if (exp.status === 'prepared' && exp.prepare_bundle) {
+      const pb = exp.prepare_bundle;
+      expSec.appendChild(el('p', 'inspector-kv', 'Zero-Key MCP Prompt (copy to host model, then paste JSON below):'));
+      const promptBox = el('textarea', 'explain-textarea');
+      promptBox.readOnly = true;
+      promptBox.rows = 6;
+      promptBox.value = pb.system_prompt + '\n\n' + pb.user_prompt;
+      expSec.appendChild(promptBox);
+
+      const form = el('form', 'explain-submit-form');
+      const respBox = el('textarea', 'explain-textarea');
+      respBox.rows = 4;
+      respBox.placeholder = pb.expected_json_schema || '{"summary":"..."}';
+      respBox.required = true;
+      const submitBtn = el('button', 'btn-primary', entry.submitting ? 'Submitting...' : 'Submit Zero-Key JSON');
+      submitBtn.type = 'submit';
+      submitBtn.disabled = Boolean(entry.submitting);
+
+      form.appendChild(respBox);
+      form.appendChild(submitBtn);
+      form.addEventListener('submit', (ev) => {
+        ev.preventDefault();
+        submitMCPExplanation(node.id, pb.ticket, respBox.value);
+      });
+      expSec.appendChild(form);
+
+      if (entry.submitError) {
+        expSec.appendChild(el('p', 'explain-error', entry.submitError));
+      }
+    }
+
+    if (Array.isArray(exp.warnings) && exp.warnings.length > 0) {
+      for (const w of exp.warnings) {
+        expSec.appendChild(el('p', 'inspector-kv', 'Note: ' + w));
+      }
+    }
+
+    return expSec;
   }
 
   for (const tab of dom.tabs) {

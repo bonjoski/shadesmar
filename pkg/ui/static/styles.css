@@ -824,6 +824,44 @@ body {
   background: var(--bg-card-hover);
 }
 
+.explain-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+}
+
+.explain-summary {
+  margin: 0.25rem 0;
+  font-size: 0.84rem;
+  line-height: 1.45;
+  color: var(--text);
+}
+
+.explain-error {
+  margin: 0.25rem 0;
+  font-size: 0.8rem;
+  color: var(--danger);
+}
+
+.explain-textarea {
+  inline-size: 100%;
+  box-sizing: border-box;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: 0.74rem;
+  padding: 0.45rem;
+  resize: vertical;
+}
+
+.explain-submit-form {
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+}
+
 @media (max-width: 1120px) {
   .workspace {
     grid-template-columns: 240px minmax(0, 1fr);

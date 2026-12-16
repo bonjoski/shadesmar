@@ -9,14 +9,18 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
+	"mime"
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"time"
 
 	"github.com/bonjoski/shadesmar/pkg/diff"
+	"github.com/bonjoski/shadesmar/pkg/explain"
 	"github.com/bonjoski/shadesmar/pkg/graph"
 	"github.com/bonjoski/shadesmar/pkg/version"
 )
@@ -53,6 +57,8 @@ type Config struct {
 	Delta          *diff.DeltaGraph
 	InitialMode    string
 	ExplainEnabled bool
+	Explainer      *explain.Service
+	RepoPath       string
 	Version        string
 }
 
@@ -61,6 +67,8 @@ type metaResponse struct {
 	RepoName           string            `json:"repo_name"`
 	InitialMode        Mode              `json:"initial_mode"`
 	ExplainEnabled     bool              `json:"explain_enabled"`
+	ExplainProvider    string            `json:"explain_provider,omitempty"`
+	OllamaModel        string            `json:"ollama_model,omitempty"`
 	HasDiff            bool              `json:"has_diff"`
 	BaseRef            string            `json:"base_ref,omitempty"`
 	BaseCommit         string            `json:"base_commit,omitempty"`
@@ -80,6 +88,8 @@ type Server struct {
 	sliceByID      map[string]graph.FeatureSlice
 	initialMode    Mode
 	explainEnabled bool
+	explainer      *explain.Service
+	repoPath       string
 	version        string
 
 	token   string
@@ -126,6 +136,18 @@ func NewServer(cfg Config) (*Server, error) {
 		ver = version.Version
 	}
 
+	explainer := cfg.Explainer
+	if cfg.ExplainEnabled && explainer == nil {
+		var expErr error
+		explainer, expErr = explain.NewService(explain.Options{
+			OllamaHost: os.Getenv("OLLAMA_HOST"),
+			RepoPath:   cfg.RepoPath,
+		})
+		if expErr != nil {
+			return nil, fmt.Errorf("init explainer: %w", expErr)
+		}
+	}
+
 	token, err := generateSessionToken()
 	if err != nil {
 		return nil, fmt.Errorf("generate session token: %w", err)
@@ -153,6 +175,8 @@ func NewServer(cfg Config) (*Server, error) {
 		sliceByID:      sliceByID,
 		initialMode:    mode,
 		explainEnabled: cfg.ExplainEnabled,
+		explainer:      explainer,
+		repoPath:       strings.TrimSpace(cfg.RepoPath),
 		version:        ver,
 		token:          token,
 		ln:             ln,
@@ -255,6 +279,8 @@ func (s *Server) buildHandler() http.Handler {
 	mux.Handle("/api/diff", s.protectAPI(http.HandlerFunc(s.handleAPIDiff)))
 	mux.Handle("/api/slice", s.protectAPI(http.HandlerFunc(s.handleAPISlice)))
 	mux.Handle("/api/blast-radius", s.protectAPI(http.HandlerFunc(s.handleAPIBlastRadius)))
+	mux.Handle("/api/explain", s.protectAPI(http.HandlerFunc(s.handleAPIExplain)))
+	mux.Handle("/api/explain/submit", s.protectAPI(http.HandlerFunc(s.handleAPIExplainSubmit)))
 
 	return s.withSecurityBaseline(mux)
 }
@@ -275,7 +301,13 @@ func (s *Server) withSecurityBaseline(next http.Handler) http.Handler {
 			return
 		}
 
-		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		if s.explainEnabled && r.URL.Path == "/api/explain/submit" {
+			if r.Method != http.MethodPost {
+				w.Header().Set("Allow", "POST")
+				writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+				return
+			}
+		} else if r.Method != http.MethodGet && r.Method != http.MethodHead {
 			w.Header().Set("Allow", "GET, HEAD")
 			writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
 			return
@@ -408,6 +440,10 @@ func (s *Server) handleAPIMeta(w http.ResponseWriter, _ *http.Request) {
 		UnguardedSinkCount: unguardedTotal,
 		Warnings:           s.graph.Warnings,
 	}
+	if s.explainEnabled && s.explainer != nil {
+		resp.ExplainProvider = string(s.explainer.DefaultProvider())
+		resp.OllamaModel = s.explainer.Model()
+	}
 	if s.delta != nil {
 		resp.BaseRef = s.delta.BaseRef
 		resp.BaseCommit = s.delta.BaseCommit
@@ -459,6 +495,85 @@ func (s *Server) handleAPIBlastRadius(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSONResponse(w, http.StatusOK, br)
+}
+
+func (s *Server) handleAPIExplain(w http.ResponseWriter, r *http.Request) {
+	if !s.explainEnabled || s.explainer == nil {
+		writeJSONError(w, http.StatusForbidden, "explain mode disabled; restart shadesmar serve with --explain")
+		return
+	}
+	id := strings.TrimSpace(r.URL.Query().Get("id"))
+	if id == "" {
+		writeJSONError(w, http.StatusBadRequest, "missing node id")
+		return
+	}
+	provider := explain.Provider(strings.TrimSpace(r.URL.Query().Get("provider")))
+	if provider != "" && !provider.Valid() {
+		writeJSONError(w, http.StatusBadRequest, "invalid provider (allowed: auto, ollama, mcp)")
+		return
+	}
+
+	if _, ok := s.graph.LookupReverseBlastRadius(id); !ok {
+		writeJSONError(w, http.StatusNotFound, "node not found")
+		return
+	}
+
+	exp, err := s.explainer.Explain(r.Context(), explain.Request{
+		Graph:    s.graph,
+		NodeID:   id,
+		SliceID:  strings.TrimSpace(r.URL.Query().Get("slice")),
+		RepoPath: s.repoPath,
+		Provider: provider,
+	})
+	if err != nil {
+		if errors.Is(err, explain.ErrNonLoopbackOllama) || errors.Is(err, explain.ErrRedirectBlocked) {
+			writeJSONError(w, http.StatusForbidden, explain.SanitizeText(err.Error(), 256))
+			return
+		}
+		writeJSONError(w, http.StatusBadGateway, explain.SanitizeText(err.Error(), 256))
+		return
+	}
+	writeJSONResponse(w, http.StatusOK, exp)
+}
+
+type explainSubmitRequest struct {
+	Ticket   string          `json:"ticket"`
+	Response json.RawMessage `json:"response"`
+}
+
+func (s *Server) handleAPIExplainSubmit(w http.ResponseWriter, r *http.Request) {
+	if !s.explainEnabled || s.explainer == nil {
+		writeJSONError(w, http.StatusForbidden, "explain mode disabled; restart shadesmar serve with --explain")
+		return
+	}
+	ct := strings.TrimSpace(r.Header.Get("Content-Type"))
+	mediaType, _, ctErr := mime.ParseMediaType(ct)
+	if ctErr != nil || mediaType != "application/json" {
+		writeJSONError(w, http.StatusUnsupportedMediaType, "Content-Type must be application/json")
+		return
+	}
+
+	r.Body = http.MaxBytesReader(w, r.Body, explain.MaxSubmitBytes)
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+
+	var req explainSubmitRequest
+	if err := dec.Decode(&req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid JSON payload")
+		return
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		writeJSONError(w, http.StatusBadRequest, "trailing JSON payload rejected")
+		return
+	}
+
+	exp, err := s.explainer.Submit(r.Context(), req.Ticket, req.Response)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, explain.SanitizeText(err.Error(), 256))
+		return
+	}
+	writeJSONResponse(w, http.StatusOK, exp)
 }
 
 func writeJSONResponse(w http.ResponseWriter, status int, payload any) {

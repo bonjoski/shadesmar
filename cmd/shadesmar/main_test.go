@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"github.com/bonjoski/shadesmar/pkg/diff"
+	"github.com/bonjoski/shadesmar/pkg/explain"
 	"github.com/bonjoski/shadesmar/pkg/graph"
 	"github.com/bonjoski/shadesmar/pkg/version"
 )
@@ -387,5 +389,204 @@ func runExec(w http.ResponseWriter, r *http.Request) {
 	errBuf.Reset()
 	if code := run([]string{"diff", "--repo", dir, "--base", "nonexistent-branch"}, &out, &errBuf); code != exitFailClose {
 		t.Fatalf("diff missing ref exit = %d, want %d (stderr=%q)", code, exitFailClose, errBuf.String())
+	}
+}
+
+func TestCLIExplainPrepareSubmitAndOllama(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module example.com/expcli\n\ngo 1.27.5\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	src := `package main
+
+import (
+	"net/http"
+	"os/exec"
+)
+
+func main() {
+	http.HandleFunc("/run", runHandler)
+}
+
+func runHandler(w http.ResponseWriter, r *http.Request) {
+	_ = exec.Command("id")
+}
+`
+	if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Discover node ID from export --json.
+	var expOut, errBuf bytes.Buffer
+	if code := run([]string{"export", "--repo", dir, "--json"}, &expOut, &errBuf); code != exitOK {
+		t.Fatalf("export exit=%d stderr=%q", code, errBuf.String())
+	}
+	var g graph.ArchGraph
+	if err := json.Unmarshal(expOut.Bytes(), &g); err != nil {
+		t.Fatal(err)
+	}
+	var sinkID string
+	for _, n := range g.Nodes {
+		if n.Layer == graph.LayerSink {
+			sinkID = n.ID
+			break
+		}
+	}
+	if sinkID == "" {
+		t.Fatalf("expected sink node in extracted graph")
+	}
+
+	// 1. Zero-key prepare.
+	var prepOut bytes.Buffer
+	errBuf.Reset()
+	if code := run([]string{"explain", "--repo", dir, "--node", sinkID, "--prepare", "--json"}, &prepOut, &errBuf); code != exitOK {
+		t.Fatalf("explain --prepare exit=%d stderr=%q", code, errBuf.String())
+	}
+	var prep explain.Explanation
+	if err := json.Unmarshal(prepOut.Bytes(), &prep); err != nil {
+		t.Fatalf("decode prepare JSON: %v", err)
+	}
+	if prep.Status != explain.StatusPrepared || prep.PrepareBundle == nil || !strings.Contains(prep.PrepareBundle.FencedArtifact, "<untrusted_artifact") {
+		t.Fatalf("unexpected prepare output: %#v", prep)
+	}
+
+	bundlePath := filepath.Join(t.TempDir(), "bundle.json")
+	if err := os.WriteFile(bundlePath, prepOut.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Zero-key submit via stdin.
+	var subOut bytes.Buffer
+	errBuf.Reset()
+	stdin := strings.NewReader(`{"summary":"Exec sink reachable from /run without auth.","security_posture":"unguarded","recommended_controls":["RequireAuth"]}`)
+	if code := runWithIO(context.Background(), []string{"explain", "--repo", dir, "--bundle", bundlePath, "--submit", "-", "--json"}, stdin, &subOut, &errBuf); code != exitOK {
+		t.Fatalf("explain --submit exit=%d stderr=%q", code, errBuf.String())
+	}
+	var sub explain.Explanation
+	if err := json.Unmarshal(subOut.Bytes(), &sub); err != nil {
+		t.Fatalf("decode submit JSON: %v", err)
+	}
+	if sub.Status != explain.StatusSynthesized || sub.Provider != "mcp-zero-key" || sub.SecurityPosture != "unguarded" {
+		t.Fatalf("unexpected submit output: %#v", sub)
+	}
+
+	// 3. Loopback Ollama synthesis.
+	ollamaSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]string{
+			"model":    "gemma4",
+			"response": `{"summary":"Loopback Ollama explanation.","security_posture":"unguarded"}`,
+		})
+	}))
+	defer ollamaSrv.Close()
+	t.Setenv("OLLAMA_HOST", ollamaSrv.URL)
+
+	var olOut bytes.Buffer
+	errBuf.Reset()
+	if code := run([]string{"explain", "--repo", dir, "--node", sinkID, "--provider", "ollama", "--json"}, &olOut, &errBuf); code != exitOK {
+		t.Fatalf("explain --provider ollama exit=%d stderr=%q", code, errBuf.String())
+	}
+	var ol explain.Explanation
+	if err := json.Unmarshal(olOut.Bytes(), &ol); err != nil {
+		t.Fatal(err)
+	}
+	if ol.Provider != "ollama" || ol.Summary != "Loopback Ollama explanation." {
+		t.Fatalf("unexpected ollama output: %#v", ol)
+	}
+
+	// 4. Non-loopback OLLAMA_HOST fails closed with exit 10.
+	t.Setenv("OLLAMA_HOST", "http://169.254.169.254:11434")
+	olOut.Reset()
+	errBuf.Reset()
+	if code := run([]string{"explain", "--repo", dir, "--node", sinkID, "--provider", "ollama"}, &olOut, &errBuf); code != exitFailClose {
+		t.Fatalf("non-loopback OLLAMA_HOST exit = %d, want %d (stderr=%q)", code, exitFailClose, errBuf.String())
+	}
+}
+
+func TestCLIExportCanonicalSchemaForCoppermindAndDustbringer(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module example.com/interop\n\ngo 1.27.5\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	src := `package main
+
+import (
+	"database/sql"
+	"net/http"
+	"os/exec"
+)
+
+func main() {
+	http.HandleFunc("/public", publicExecHandler)
+	http.Handle("/admin", RequireAuth(http.HandlerFunc(adminQueryHandler)))
+}
+
+func RequireAuth(next http.Handler) http.Handler {
+	return next
+}
+
+func publicExecHandler(w http.ResponseWriter, r *http.Request) {
+	_ = exec.Command("id")
+}
+
+func adminQueryHandler(w http.ResponseWriter, r *http.Request) {
+	var db *sql.DB
+	_, _ = db.Query("SELECT 1")
+}
+`
+	if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var out1, out2, compactOut, errBuf bytes.Buffer
+	if code := run([]string{"export", "--repo", dir, "--json"}, &out1, &errBuf); code != exitOK {
+		t.Fatalf("export 1 exit=%d stderr=%q", code, errBuf.String())
+	}
+	if code := run([]string{"export", "--repo", dir, "--json"}, &out2, &errBuf); code != exitOK {
+		t.Fatalf("export 2 exit=%d stderr=%q", code, errBuf.String())
+	}
+	if out1.String() != out2.String() {
+		t.Fatalf("export --json is non-deterministic across identical runs")
+	}
+	if code := run([]string{"export", "--repo", dir, "--json", "--compact"}, &compactOut, &errBuf); code != exitOK {
+		t.Fatalf("export --compact exit=%d stderr=%q", code, errBuf.String())
+	}
+	if strings.Contains(strings.TrimSpace(compactOut.String()), "\n") {
+		t.Fatalf("expected single-line compact JSON, got:\n%s", compactOut.String())
+	}
+
+	// Verify size is well within Coppermind (1 MiB) and Dustbringer (4 MiB) caps.
+	if compactOut.Len() > 1<<20 {
+		t.Fatalf("compact export exceeded 1 MiB Coppermind stdin cap: %d bytes", compactOut.Len())
+	}
+
+	// Simulate Dustbringer `check --targets-from -` consumer parsing canonical ArchGraph JSON.
+	var g graph.ArchGraph
+	if err := json.Unmarshal(out1.Bytes(), &g); err != nil {
+		t.Fatalf("decode export JSON: %v", err)
+	}
+	if err := g.Validate(); err != nil {
+		t.Fatalf("exported graph failed Validate(): %v", err)
+	}
+	if g.SchemaVersion != graph.SchemaVersion {
+		t.Fatalf("schema_version = %q, want %q", g.SchemaVersion, graph.SchemaVersion)
+	}
+	if len(g.Slices) < 2 {
+		t.Fatalf("expected >=2 FeatureSlices for HTTP entrypoints, got %d", len(g.Slices))
+	}
+
+	var sawPublicUnguarded, sawAdminGuarded bool
+	for _, sl := range g.Slices {
+		if sl.Entrypoint.File == "" || sl.Entrypoint.StartLine == 0 {
+			t.Fatalf("slice %q entrypoint missing file/line for Dustbringer targeting: %#v", sl.FeatureID, sl.Entrypoint)
+		}
+		if strings.Contains(sl.Entrypoint.Name, "/public") && sl.UnguardedSinkCount >= 1 {
+			sawPublicUnguarded = true
+		}
+		if strings.Contains(sl.Entrypoint.Name, "/admin") && sl.UnguardedSinkCount == 0 {
+			sawAdminGuarded = true
+		}
+	}
+	if !sawPublicUnguarded || !sawAdminGuarded {
+		t.Fatalf("expected unguarded /public and guarded /admin slices, got public=%t admin=%t", sawPublicUnguarded, sawAdminGuarded)
 	}
 }

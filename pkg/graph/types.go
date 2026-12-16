@@ -160,6 +160,12 @@ func (g *ArchGraph) Normalize() {
 	if g.SchemaVersion == "" {
 		g.SchemaVersion = SchemaVersion
 	}
+	if g.Nodes == nil {
+		g.Nodes = []Node{}
+	}
+	if g.Edges == nil {
+		g.Edges = []Edge{}
+	}
 
 	for i := range g.Nodes {
 		normalizeNode(&g.Nodes[i])
@@ -172,6 +178,12 @@ func (g *ArchGraph) Normalize() {
 	slices.SortFunc(g.Edges, compareEdges)
 
 	for i := range g.Slices {
+		if g.Slices[i].Nodes == nil {
+			g.Slices[i].Nodes = []Node{}
+		}
+		if g.Slices[i].Edges == nil {
+			g.Slices[i].Edges = []Edge{}
+		}
 		normalizeNode(&g.Slices[i].Entrypoint)
 		for j := range g.Slices[i].Nodes {
 			normalizeNode(&g.Slices[i].Nodes[j])

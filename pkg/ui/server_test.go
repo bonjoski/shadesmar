@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/bonjoski/shadesmar/pkg/diff"
+	"github.com/bonjoski/shadesmar/pkg/explain"
 	"github.com/bonjoski/shadesmar/pkg/graph"
 )
 
@@ -480,4 +481,192 @@ func FuzzHostAndOriginValidation(f *testing.F) {
 			}
 		}
 	})
+}
+
+func TestServerExplainDisabledByDefault(t *testing.T) {
+	srv, err := NewServer(Config{Graph: sampleTestGraph(), ExplainEnabled: false})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	defer func() { _ = srv.Close() }()
+
+	req := httptest.NewRequest(http.MethodGet, "http://"+srv.Addr()+"/api/explain?id=sink:exec:cmd", nil)
+	req.Host = srv.Addr()
+	req.Header.Set("X-Shadesmar-Token", srv.Token())
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("GET /api/explain when disabled = %d, want 403", rec.Code)
+	}
+
+	postReq := httptest.NewRequest(http.MethodPost, "http://"+srv.Addr()+"/api/explain/submit", strings.NewReader(`{}`))
+	postReq.Host = srv.Addr()
+	postReq.Header.Set("X-Shadesmar-Token", srv.Token())
+	postReq.Header.Set("Content-Type", "application/json")
+	postRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(postRec, postReq)
+	if postRec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("POST /api/explain/submit when disabled = %d, want 405", postRec.Code)
+	}
+}
+
+func TestServerExplainEnabledOllamaAndZeroKeyMCP(t *testing.T) {
+	ollamaMock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]string{
+			"model":    "gemma4",
+			"response": `{"summary":"Command execution sink reachable from GET /public.","security_posture":"unguarded","trust_boundary_notes":["GET /public lacks auth"],"recommended_controls":["RequireJWT"]}`,
+		})
+	}))
+	defer ollamaMock.Close()
+
+	expSvc, err := explain.NewService(explain.Options{
+		OllamaHost: ollamaMock.URL,
+		Model:      "gemma4",
+		Provider:   explain.ProviderAuto,
+	})
+	if err != nil {
+		t.Fatalf("explain.NewService: %v", err)
+	}
+
+	srv, err := NewServer(Config{
+		Graph:          sampleTestGraph(),
+		ExplainEnabled: true,
+		Explainer:      expSvc,
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	defer func() { _ = srv.Close() }()
+
+	// 1. /api/meta reports explain_enabled=true.
+	metaReq := httptest.NewRequest(http.MethodGet, "http://"+srv.Addr()+"/api/meta", nil)
+	metaReq.Host = srv.Addr()
+	metaReq.Header.Set("X-Shadesmar-Token", srv.Token())
+	metaRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(metaRec, metaReq)
+	if metaRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/meta = %d", metaRec.Code)
+	}
+	var meta metaResponse
+	if err := json.Unmarshal(metaRec.Body.Bytes(), &meta); err != nil {
+		t.Fatal(err)
+	}
+	if !meta.ExplainEnabled || meta.OllamaModel != "gemma4" {
+		t.Fatalf("unexpected metaResponse: %#v", meta)
+	}
+
+	// 2. GET /api/explain synthesizes via loopback Ollama.
+	expReq := httptest.NewRequest(http.MethodGet, "http://"+srv.Addr()+"/api/explain?id=sink:exec:cmd", nil)
+	expReq.Host = srv.Addr()
+	expReq.Header.Set("X-Shadesmar-Token", srv.Token())
+	expRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(expRec, expReq)
+	if expRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/explain = %d, body=%s", expRec.Code, expRec.Body.String())
+	}
+	var exp explain.Explanation
+	if err := json.Unmarshal(expRec.Body.Bytes(), &exp); err != nil {
+		t.Fatal(err)
+	}
+	if exp.Status != explain.StatusSynthesized || exp.Provider != "ollama" || !exp.UntrustedFenced {
+		t.Fatalf("unexpected Ollama explanation: %#v", exp)
+	}
+
+	// 3. GET /api/explain?provider=mcp prepares zero-key ticket.
+	mcpReq := httptest.NewRequest(http.MethodGet, "http://"+srv.Addr()+"/api/explain?id=sink:exec:cmd&provider=mcp", nil)
+	mcpReq.Host = srv.Addr()
+	mcpReq.Header.Set("X-Shadesmar-Token", srv.Token())
+	mcpRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(mcpRec, mcpReq)
+	if mcpRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/explain?provider=mcp = %d, body=%s", mcpRec.Code, mcpRec.Body.String())
+	}
+	var prep explain.Explanation
+	if err := json.Unmarshal(mcpRec.Body.Bytes(), &prep); err != nil {
+		t.Fatal(err)
+	}
+	if prep.Status != explain.StatusPrepared || prep.PrepareBundle == nil {
+		t.Fatalf("expected prepared bundle, got %#v", prep)
+	}
+
+	// 4. POST /api/explain/submit enforces token, Origin, and single-use ticket.
+	body := `{"ticket":` + mustJSONQuote(t, prep.PrepareBundle.Ticket) + `,"response":{"summary":"Zero-key synthesized summary.","security_posture":"unguarded"}}`
+
+	unauthPost := httptest.NewRequest(http.MethodPost, "http://"+srv.Addr()+"/api/explain/submit", strings.NewReader(body))
+	unauthPost.Host = srv.Addr()
+	unauthPost.Header.Set("Content-Type", "application/json")
+	unauthRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(unauthRec, unauthPost)
+	if unauthRec.Code != http.StatusUnauthorized {
+		t.Fatalf("unauth POST /api/explain/submit = %d, want 401", unauthRec.Code)
+	}
+
+	missingCTPost := httptest.NewRequest(http.MethodPost, "http://"+srv.Addr()+"/api/explain/submit", strings.NewReader(body))
+	missingCTPost.Host = srv.Addr()
+	missingCTPost.Header.Set("X-Shadesmar-Token", srv.Token())
+	missingCTRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(missingCTRec, missingCTPost)
+	if missingCTRec.Code != http.StatusUnsupportedMediaType {
+		t.Fatalf("missing Content-Type POST /api/explain/submit = %d, want 415", missingCTRec.Code)
+	}
+
+	badOriginPost := httptest.NewRequest(http.MethodPost, "http://"+srv.Addr()+"/api/explain/submit", strings.NewReader(body))
+	badOriginPost.Host = srv.Addr()
+	badOriginPost.Header.Set("X-Shadesmar-Token", srv.Token())
+	badOriginPost.Header.Set("Origin", "http://evil.com:"+srv.portStr)
+	badOriginPost.Header.Set("Content-Type", "application/json")
+	badOriginRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(badOriginRec, badOriginPost)
+	if badOriginRec.Code != http.StatusForbidden {
+		t.Fatalf("foreign origin POST /api/explain/submit = %d, want 403", badOriginRec.Code)
+	}
+
+	goodPost := httptest.NewRequest(http.MethodPost, "http://"+srv.Addr()+"/api/explain/submit", strings.NewReader(body))
+	goodPost.Host = srv.Addr()
+	goodPost.Header.Set("X-Shadesmar-Token", srv.Token())
+	goodPost.Header.Set("Origin", srv.BaseURL())
+	goodPost.Header.Set("Sec-Fetch-Site", "same-origin")
+	goodPost.Header.Set("Content-Type", "application/json")
+	goodRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(goodRec, goodPost)
+	if goodRec.Code != http.StatusOK {
+		t.Fatalf("valid POST /api/explain/submit = %d, body=%s", goodRec.Code, goodRec.Body.String())
+	}
+	var subExp explain.Explanation
+	if err := json.Unmarshal(goodRec.Body.Bytes(), &subExp); err != nil {
+		t.Fatal(err)
+	}
+	if subExp.Status != explain.StatusSynthesized || subExp.Provider != "mcp-zero-key" {
+		t.Fatalf("unexpected submitted explanation: %#v", subExp)
+	}
+
+	// Replay of same single-use ticket must fail closed.
+	replayPost := httptest.NewRequest(http.MethodPost, "http://"+srv.Addr()+"/api/explain/submit", strings.NewReader(body))
+	replayPost.Host = srv.Addr()
+	replayPost.Header.Set("X-Shadesmar-Token", srv.Token())
+	replayPost.Header.Set("Content-Type", "application/json")
+	replayRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(replayRec, replayPost)
+	if replayRec.Code != http.StatusBadRequest {
+		t.Fatalf("replay POST /api/explain/submit = %d, want 400", replayRec.Code)
+	}
+
+	// Other endpoints remain strictly read-only even when ExplainEnabled=true.
+	postGraph := httptest.NewRequest(http.MethodPost, "http://"+srv.Addr()+"/api/graph", nil)
+	postGraph.Host = srv.Addr()
+	postGraph.Header.Set("X-Shadesmar-Token", srv.Token())
+	postGraphRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(postGraphRec, postGraph)
+	if postGraphRec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("POST /api/graph = %d, want 405", postGraphRec.Code)
+	}
+}
+
+func mustJSONQuote(t *testing.T, s string) string {
+	t.Helper()
+	b, err := json.Marshal(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
 }
