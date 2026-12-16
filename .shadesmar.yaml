@@ -1,0 +1,5 @@
+controls:
+  - match: protectAPI
+    badge: auth_session
+  - match: withSecurityBaseline
+    badge: input_validation
