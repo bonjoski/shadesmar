@@ -10,6 +10,8 @@
     graph: null,
     delta: null,
     mode: 'architecture',
+    trustTier: 'all',
+    groupByTrustTier: true,
     activeSliceId: '',
     filter: '',
     selectedNodeId: '',
@@ -23,6 +25,8 @@
   const dom = {
     repoMeta: document.getElementById('repo-meta'),
     tabs: Array.from(document.querySelectorAll('.mode-tab')),
+    tierBtns: Array.from(document.querySelectorAll('.tier-btn')),
+    groupTrustBtn: document.getElementById('group-trust-btn'),
     filterInput: document.getElementById('filter-input'),
     tokenGate: document.getElementById('token-gate'),
     tokenForm: document.getElementById('token-form'),
@@ -234,6 +238,7 @@
 
       showWorkspace();
       syncModeTabs(false);
+      syncTrustControls();
       renderAll();
     } catch (err) {
       if (err && (err.status === 401 || err.status === 403)) {
@@ -249,10 +254,61 @@
     }
   }
 
+  function sliceTrustBoundary(sl) {
+    if (!sl) return '';
+    if (sl.trust_boundary) return sl.trust_boundary;
+    const ep = sl.entrypoint;
+    if (ep && ep.trust_boundary) return ep.trust_boundary;
+    const kind = ep ? ep.kind : '';
+    if (kind === 'http_route') return 'network_http';
+    if (kind === 'grpc_service') return 'network_grpc';
+    if (kind === 'mcp_tool') return 'mcp_tool';
+    if (kind === 'cli_cmd') return 'local_cli';
+    return '';
+  }
+
+  function trustTierRank(tb) {
+    switch (tb) {
+      case 'network_http': return 0;
+      case 'network_grpc': return 1;
+      case 'mcp_tool': return 2;
+      case 'local_cli': return 3;
+      default: return 4;
+    }
+  }
+
+  function trustBoundaryLabel(tb) {
+    switch (tb) {
+      case 'network_http': return 'Network HTTP';
+      case 'network_grpc': return 'Network gRPC';
+      case 'mcp_tool': return 'MCP Tool';
+      case 'local_cli': return 'Local CLI';
+      default: return 'Other Surface';
+    }
+  }
+
+  function sliceMatchesTrustTier(sl) {
+    if (state.trustTier === 'all') return true;
+    const tb = sliceTrustBoundary(sl);
+    if (state.trustTier === 'network') return tb === 'network_http' || tb === 'network_grpc';
+    if (state.trustTier === 'mcp') return tb === 'mcp_tool';
+    if (state.trustTier === 'cli') return tb === 'local_cli';
+    return true;
+  }
+
   function orderedSlices() {
     const slices = (state.graph && state.graph.slices) ? state.graph.slices.slice() : [];
     if (state.mode === 'security') {
       slices.sort((a, b) => {
+        const aUng = (a.unguarded_sink_count || 0) > 0 ? 1 : 0;
+        const bUng = (b.unguarded_sink_count || 0) > 0 ? 1 : 0;
+        if (bUng !== aUng) {
+          return bUng - aUng;
+        }
+        if (state.groupByTrustTier) {
+          const rankDiff = trustTierRank(sliceTrustBoundary(a)) - trustTierRank(sliceTrustBoundary(b));
+          if (rankDiff !== 0) return rankDiff;
+        }
         if ((b.unguarded_sink_count || 0) !== (a.unguarded_sink_count || 0)) {
           return (b.unguarded_sink_count || 0) - (a.unguarded_sink_count || 0);
         }
@@ -273,10 +329,29 @@
         };
         const ds = score(b) - score(a);
         if (ds !== 0) return ds;
+        if (state.groupByTrustTier) {
+          const rankDiff = trustTierRank(sliceTrustBoundary(a)) - trustTierRank(sliceTrustBoundary(b));
+          if (rankDiff !== 0) return rankDiff;
+        }
+        return a.feature_id.localeCompare(b.feature_id);
+      });
+    } else if (state.groupByTrustTier) {
+      slices.sort((a, b) => {
+        const rankDiff = trustTierRank(sliceTrustBoundary(a)) - trustTierRank(sliceTrustBoundary(b));
+        if (rankDiff !== 0) return rankDiff;
         return a.feature_id.localeCompare(b.feature_id);
       });
     }
     return slices;
+  }
+
+  function syncTrustControls() {
+    for (const btn of dom.tierBtns) {
+      btn.setAttribute('aria-pressed', btn.dataset.tier === state.trustTier ? 'true' : 'false');
+    }
+    if (dom.groupTrustBtn) {
+      dom.groupTrustBtn.setAttribute('aria-pressed', state.groupByTrustTier ? 'true' : 'false');
+    }
   }
 
   function matchesFilter(text) {
@@ -362,14 +437,30 @@
   }
 
   function renderSidebar() {
-    const slices = orderedSlices().filter(sliceMatchesFilter);
+    const slices = orderedSlices().filter((sl) => sliceMatchesTrustTier(sl) && sliceMatchesFilter(sl));
+    if (slices.length > 0 && !slices.some((sl) => sl.feature_id === state.activeSliceId)) {
+      state.activeSliceId = slices[0].feature_id;
+    } else if (slices.length === 0) {
+      state.activeSliceId = '';
+    }
     dom.sliceCountBadge.textContent = String(slices.length);
     const sliceItems = [];
 
     const affectedSet = new Set(state.blastRadius ? (state.blastRadius.affected_slices || []) : []);
     const unguardedHitSet = new Set(state.blastRadius ? (state.blastRadius.unguarded_entrypoints || []) : []);
 
+    let lastTierGroup = '';
     for (const sl of slices) {
+      const tb = sliceTrustBoundary(sl);
+      if (state.groupByTrustTier) {
+        const groupKey = (state.mode === 'security' ? ((sl.unguarded_sink_count || 0) > 0 ? 'unguarded:' : 'guarded:') : '') + tb;
+        if (groupKey !== lastTierGroup) {
+          lastTierGroup = groupKey;
+          const prefix = state.mode === 'security' ? ((sl.unguarded_sink_count || 0) > 0 ? 'Unguarded • ' : 'Guarded • ') : '';
+          sliceItems.push(el('li', 'nav-group-header', prefix + trustBoundaryLabel(tb)));
+        }
+      }
+
       const li = el('li');
       const btn = el('button', 'nav-item-btn');
       btn.type = 'button';
@@ -382,7 +473,9 @@
 
       const title = el('span', 'nav-item-title', (sl.entrypoint && sl.entrypoint.name) || sl.feature_id);
       const metaRow = el('div', 'nav-item-meta');
-      if (sl.entrypoint && sl.entrypoint.kind) {
+      if (tb) {
+        metaRow.appendChild(pill(tb, 'pill-muted'));
+      } else if (sl.entrypoint && sl.entrypoint.kind) {
         metaRow.appendChild(pill(sl.entrypoint.kind, 'pill-muted'));
       }
       if ((sl.unguarded_sink_count || 0) > 0) {
@@ -413,8 +506,13 @@
     }
     dom.sliceList.replaceChildren(...sliceItems);
 
+    const visibleSliceIds = new Set(slices.map((sl) => sl.feature_id));
     const sinks = ((state.graph && state.graph.nodes) || []).filter((n) => {
       if (n.layer !== 'sink') return false;
+      if (state.trustTier !== 'all') {
+        const callers = n.reverse_reachable_from || [];
+        if (!callers.some((epId) => visibleSliceIds.has(epId))) return false;
+      }
       return matchesFilter(n.name) || matchesFilter(n.sink_class) || matchesFilter(n.file);
     });
     dom.sinkCountBadge.textContent = String(sinks.length);
@@ -442,8 +540,32 @@
 
     if (state.mode === 'diff' && state.delta && Array.isArray(state.delta.findings)) {
       dom.findingsSection.hidden = false;
+      const visibleSliceNodeIds = new Set();
+      for (const sl of slices) {
+        if (sl.entrypoint) visibleSliceNodeIds.add(sl.entrypoint.id);
+        for (const n of sl.nodes || []) {
+          visibleSliceNodeIds.add(n.id);
+        }
+      }
+      const findingMatchesTrustTier = (f) => {
+        if (state.trustTier === 'all') return true;
+        const epId = f.entrypoint_id || '';
+        if (epId) {
+          if (state.trustTier === 'network') return epId.startsWith('surface:http:') || epId.startsWith('surface:grpc:');
+          if (state.trustTier === 'mcp') return epId.startsWith('surface:mcp:');
+          if (state.trustTier === 'cli') return epId.startsWith('surface:cli:');
+        }
+        if (f.node_id) {
+          if (state.trustTier === 'network' && (f.node_id.startsWith('surface:http:') || f.node_id.startsWith('surface:grpc:'))) return true;
+          if (state.trustTier === 'mcp' && f.node_id.startsWith('surface:mcp:')) return true;
+          if (state.trustTier === 'cli' && f.node_id.startsWith('surface:cli:')) return true;
+          return visibleSliceNodeIds.has(f.node_id);
+        }
+        return false;
+      };
       const findings = state.delta.findings.filter((f) =>
-        matchesFilter(f.title) || matchesFilter(f.detail) || matchesFilter(f.kind) || matchesFilter(f.file)
+        findingMatchesTrustTier(f) &&
+        (matchesFilter(f.title) || matchesFilter(f.detail) || matchesFilter(f.kind) || matchesFilter(f.file))
       );
       dom.findingCountBadge.textContent = String(findings.length);
       const items = findings.map((f) => {
@@ -541,6 +663,10 @@
     dom.activeSliceSubtitle.textContent = loc;
 
     const badges = [];
+    const sliceTB = sliceTrustBoundary(sl);
+    if (sliceTB) {
+      badges.push(pill(sliceTB, 'pill-muted'));
+    }
     badges.push(pill((sl.nodes || []).length + ' nodes', 'pill-muted'));
     badges.push(pill((sl.edges || []).length + ' edges', 'pill-muted'));
     if ((sl.unguarded_sink_count || 0) > 0) {
@@ -615,11 +741,23 @@
 
         const topRow = el('div', 'badge-row');
         topRow.appendChild(pill(n.kind || n.layer, 'pill-muted'));
+        if (n.trust_boundary) {
+          topRow.appendChild(pill(n.trust_boundary, 'pill-muted'));
+        }
         if (n.sink_class) {
           topRow.appendChild(pill(n.sink_class, 'pill-warn'));
         }
         if (n.layer === 'sink' && unguardedTargets.has(n.id)) {
           topRow.appendChild(pill('unguarded', 'pill-danger'));
+        }
+        if (n.metadata && n.metadata.missing_context === 'true') {
+          topRow.appendChild(pill('missing_context', 'pill-warn'));
+        }
+        if (n.metadata && n.metadata.missing_timeout === 'true') {
+          topRow.appendChild(pill('missing_timeout', 'pill-warn'));
+        }
+        if (n.metadata && n.metadata.insecure_skip_verify === 'true') {
+          topRow.appendChild(pill('insecure_skip_verify', 'pill-danger'));
         }
         if (n.diff_state) {
           topRow.appendChild(pill(n.diff_state, 'pill-' + n.diff_state));
@@ -906,6 +1044,9 @@
     idSec.appendChild(el('h3', '', 'Node Identity & Source'));
     idSec.appendChild(el('p', 'inspector-kv', 'ID: ' + node.id));
     idSec.appendChild(el('p', 'inspector-kv', 'Kind: ' + (node.kind || node.layer)));
+    if (node.trust_boundary) {
+      idSec.appendChild(el('p', 'inspector-kv', 'Trust Boundary: ' + node.trust_boundary));
+    }
     if (node.file) {
       const range = node.start_line
         ? (node.end_line && node.end_line !== node.start_line ? ':' + node.start_line + '-' + node.end_line : ':' + node.start_line)
@@ -1133,6 +1274,27 @@
         ev.preventDefault();
         setMode(dom.tabs[nextIdx].dataset.mode, true);
       }
+    });
+  }
+
+  for (const btn of dom.tierBtns) {
+    btn.addEventListener('click', () => {
+      state.trustTier = btn.dataset.tier || 'all';
+      syncTrustControls();
+      renderSidebar();
+      renderSwimlane();
+      renderInspector();
+      announce('Filtered trust tier: ' + state.trustTier);
+    });
+  }
+
+  if (dom.groupTrustBtn) {
+    dom.groupTrustBtn.addEventListener('click', () => {
+      state.groupByTrustTier = !state.groupByTrustTier;
+      syncTrustControls();
+      renderSidebar();
+      renderSwimlane();
+      announce(state.groupByTrustTier ? 'Grouped slices by trust tier.' : 'Disabled trust-tier grouping.');
     });
   }
 

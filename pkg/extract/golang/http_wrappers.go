@@ -551,7 +551,7 @@ func (gb *graphBuilder) isHTTPServerTypeExpr(pf *parsedFile, typeExpr ast.Expr) 
 		return false
 	}
 	if pf.types != nil {
-		if tv, ok := pf.types.Types[typeExpr]; ok && tv.Type != nil {
+		if tv, ok := pf.types.Types[typeExpr]; ok && isValidGoType(tv.Type) {
 			return isHTTPServerType(tv.Type)
 		}
 	}
@@ -621,7 +621,7 @@ func (gb *graphBuilder) isHTTPServerComposite(pf *parsedFile, lit *ast.Composite
 		return false
 	}
 	if pf.types != nil {
-		if tv, ok := pf.types.Types[lit]; ok && tv.Type != nil {
+		if tv, ok := pf.types.Types[lit]; ok && isValidGoType(tv.Type) {
 			if isHTTPServerType(tv.Type) {
 				return true
 			}
@@ -646,7 +646,7 @@ func (gb *graphBuilder) isHTTPServerReceiver(pf *parsedFile, ownerKey string, re
 		return false
 	}
 	if pf.types != nil {
-		if tv, ok := pf.types.Types[recv]; ok && tv.Type != nil {
+		if tv, ok := pf.types.Types[recv]; ok && isValidGoType(tv.Type) {
 			if isHTTPServerType(tv.Type) {
 				return true
 			}
@@ -1466,7 +1466,7 @@ func (gb *graphBuilder) isLikelyHandlerExpr(pf *parsedFile, ownerKey string, pos
 	}
 
 	if pf.types != nil {
-		if tv, ok := pf.types.Types[expr]; ok && tv.Type != nil {
+		if tv, ok := pf.types.Types[expr]; ok && isValidGoType(tv.Type) {
 			if typeImplementsHTTPHandler(tv.Type) {
 				return true
 			}

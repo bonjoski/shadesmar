@@ -459,16 +459,46 @@ func (s *Server) handleAPIMeta(w http.ResponseWriter, _ *http.Request) {
 	writeJSONResponse(w, http.StatusOK, resp)
 }
 
-func (s *Server) handleAPIGraph(w http.ResponseWriter, _ *http.Request) {
-	writeJSONResponse(w, http.StatusOK, s.graph)
+func (s *Server) handleAPIGraph(w http.ResponseWriter, r *http.Request) {
+	rawTier := strings.TrimSpace(r.URL.Query().Get("trust_tier"))
+	if rawTier == "" {
+		writeJSONResponse(w, http.StatusOK, s.graph)
+		return
+	}
+	tier, err := graph.ParseTrustTier(rawTier)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	filtered, err := s.graph.FilterByTrustTier(tier)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSONResponse(w, http.StatusOK, filtered)
 }
 
-func (s *Server) handleAPIDiff(w http.ResponseWriter, _ *http.Request) {
+func (s *Server) handleAPIDiff(w http.ResponseWriter, r *http.Request) {
 	if s.delta == nil {
 		writeJSONResponse(w, http.StatusOK, map[string]any{"has_diff": false})
 		return
 	}
-	writeJSONResponse(w, http.StatusOK, s.delta)
+	rawTier := strings.TrimSpace(r.URL.Query().Get("trust_tier"))
+	if rawTier == "" {
+		writeJSONResponse(w, http.StatusOK, s.delta)
+		return
+	}
+	tier, err := graph.ParseTrustTier(rawTier)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	filtered, err := s.delta.FilterByTrustTier(tier)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSONResponse(w, http.StatusOK, filtered)
 }
 
 func (s *Server) handleAPISlice(w http.ResponseWriter, r *http.Request) {

@@ -645,3 +645,102 @@ func TestCLISubcommandHelpAndNoGoPackagesDiagnostic(t *testing.T) {
 		t.Fatalf("expected no_go_packages warning for non-Go repo, got %v", g.Warnings)
 	}
 }
+
+func TestCLITrustTierFilteringOnExportAndDiff(t *testing.T) {
+	dir := t.TempDir()
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+		cmd.Env = append(os.Environ(),
+			"GIT_CONFIG_NOSYSTEM=1",
+			"GIT_CONFIG_GLOBAL=/dev/null",
+			"GIT_AUTHOR_NAME=Tester",
+			"GIT_AUTHOR_EMAIL=tester@example.com",
+			"GIT_COMMITTER_NAME=Tester",
+			"GIT_COMMITTER_EMAIL=tester@example.com",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, string(out))
+		}
+	}
+	runGit("init", "-b", "main")
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module example.com/tiercli\n\ngo 1.27.5\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	baseGo := `package main
+
+import "net/http"
+
+func main() {
+	http.HandleFunc("/health", health)
+}
+
+func health(w http.ResponseWriter, r *http.Request) {}
+`
+	if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte(baseGo), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", "-A")
+	runGit("commit", "--no-gpg-sign", "-m", "base")
+
+	headGo := `package main
+
+import (
+	"flag"
+	"net/http"
+	"os/exec"
+)
+
+func main() {
+	switchIf := flag.NewFlagSet("local-task", flag.ContinueOnError)
+	_ = switchIf.Parse(nil)
+	runLocal()
+	http.HandleFunc("/health", health)
+}
+
+func health(w http.ResponseWriter, r *http.Request) {}
+func runLocal() {
+	_ = exec.Command("id")
+}
+`
+	if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte(headGo), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. export --trust-tier network keeps only /health (network_http).
+	var out, errBuf bytes.Buffer
+	if code := run([]string{"export", "--repo", dir, "--trust-tier", "network", "--json"}, &out, &errBuf); code != exitOK {
+		t.Fatalf("export --trust-tier network exit=%d stderr=%q", code, errBuf.String())
+	}
+	var netGraph graph.ArchGraph
+	if err := json.Unmarshal(out.Bytes(), &netGraph); err != nil {
+		t.Fatal(err)
+	}
+	if len(netGraph.Slices) != 1 || netGraph.Slices[0].TrustBoundary != graph.TrustBoundaryNetworkHTTP {
+		t.Fatalf("expected 1 network_http slice, got %#v", netGraph.Slices)
+	}
+
+	// 2. diff --trust-tier network --fail-on-unguarded passes when only a CLI unguarded path was added.
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"diff", "--repo", dir, "--base", "main", "--trust-tier", "network", "--fail-on-unguarded"}, &out, &errBuf); code != exitOK {
+		t.Fatalf("diff --trust-tier network --fail-on-unguarded exit=%d, want 0 (stderr=%q)", code, errBuf.String())
+	}
+
+	// 3. diff --trust-tier cli --fail-on-unguarded fails closed (exit 10).
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"diff", "--repo", dir, "--base", "main", "--trust-tier", "cli", "--fail-on-unguarded"}, &out, &errBuf); code != exitFailClose {
+		t.Fatalf("diff --trust-tier cli --fail-on-unguarded exit=%d, want %d", code, exitFailClose)
+	}
+
+	// 4. Invalid --trust-tier fails closed with exitUsage.
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"export", "--repo", dir, "--trust-tier", "bogus"}, &out, &errBuf); code != exitUsage {
+		t.Fatalf("export --trust-tier bogus exit=%d, want %d", code, exitUsage)
+	}
+	if !strings.Contains(errBuf.String(), "ERR_INVALID_TRUST_TIER") {
+		t.Fatalf("expected ERR_INVALID_TRUST_TIER, got %q", errBuf.String())
+	}
+}

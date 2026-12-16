@@ -87,14 +87,15 @@ func (gb *graphBuilder) extractJSONRPCMCPTools() {
 		effectiveControls := intersectStringSets(controlSets)
 		first := group[0]
 		gb.addNode(graph.Node{
-			ID:        entryID,
-			Layer:     graph.LayerSurface,
-			Kind:      "mcp_tool",
-			Name:      first.toolName,
-			File:      first.pf.relPath,
-			StartLine: first.line,
-			EndLine:   first.line,
-			Controls:  effectiveControls,
+			ID:            entryID,
+			Layer:         graph.LayerSurface,
+			Kind:          "mcp_tool",
+			TrustBoundary: graph.TrustBoundaryMCPTool,
+			Name:          first.toolName,
+			File:          first.pf.relPath,
+			StartLine:     first.line,
+			EndLine:       first.line,
+			Controls:      effectiveControls,
 		})
 		if first.linkFn != nil {
 			first.linkFn(effectiveControls)
@@ -524,7 +525,7 @@ func (gb *graphBuilder) tryExtractMCPToolMapLookup(
 
 func (gb *graphBuilder) isStringKeyedMapExpr(pf *parsedFile, expr ast.Expr) bool {
 	if pf.types != nil {
-		if tv, ok := pf.types.Types[expr]; ok && tv.Type != nil {
+		if tv, ok := pf.types.Types[expr]; ok && isValidGoType(tv.Type) {
 			m, ok := types.Unalias(tv.Type).(*types.Map)
 			if !ok {
 				return false
@@ -996,7 +997,7 @@ func (gb *graphBuilder) linkCaseBodyTarget(entryID string, pf *parsedFile, body 
 	}
 
 	domID := fmt.Sprintf("domain:inline:%s:%d", pf.relPath, line)
-	blk := &ast.BlockStmt{List: body}
+	blk := &ast.BlockStmt{Lbrace: body[0].Pos(), List: body, Rbrace: body[len(body)-1].End()}
 	domControls := dedupControls(gb.collectInlineControls(pf, blk))
 	accControls := dedupControls(append(append([]string(nil), preControls...), domControls...))
 	endLine := line
@@ -1019,7 +1020,7 @@ func (gb *graphBuilder) linkCaseBodyTarget(entryID string, pf *parsedFile, body 
 		Kind:     graph.EdgeRoutesTo,
 		Controls: accControls,
 	})
-	gb.traceBlock(pf, blk, domID, accControls, map[string]bool{}, 0)
+	gb.traceBlock(pf, "", blk, domID, accControls, map[string]bool{}, 0)
 }
 
 func (gb *graphBuilder) linkFuncLitWithControls(entryID string, pf *parsedFile, fl *ast.FuncLit, preControls []string) {
@@ -1047,7 +1048,7 @@ func (gb *graphBuilder) linkFuncLitWithControls(entryID string, pf *parsedFile, 
 		Kind:     graph.EdgeRoutesTo,
 		Controls: accControls,
 	})
-	gb.traceBlock(pf, fl.Body, domID, accControls, map[string]bool{}, 0)
+	gb.traceBlock(pf, "", fl.Body, domID, accControls, map[string]bool{}, 0)
 }
 
 func (gb *graphBuilder) linkDefWithControls(entryID string, def *funcDef, preControls []string) {
@@ -1074,7 +1075,7 @@ func (gb *graphBuilder) linkDefWithControls(entryID string, def *funcDef, preCon
 		Controls: accControls,
 	})
 	visited := map[string]bool{traceVisitKey(def.key, len(accControls) == 0): true}
-	gb.traceBlock(def.pf, def.decl.Body, domID, accControls, visited, 0)
+	gb.traceBlock(def.pf, def.key, def.decl.Body, domID, accControls, visited, 0)
 }
 
 func singleDirectCallInStmts(stmts []ast.Stmt) *ast.CallExpr {
@@ -1349,13 +1350,14 @@ func (gb *graphBuilder) extractCLISwitchStmt(
 
 			entryID := fmt.Sprintf("surface:cli:%s:%s:%d", fullCmd, pf.relPath, line)
 			gb.addNode(graph.Node{
-				ID:        entryID,
-				Layer:     graph.LayerSurface,
-				Kind:      "cli_cmd",
-				Name:      fullCmd,
-				File:      pf.relPath,
-				StartLine: line,
-				EndLine:   line,
+				ID:            entryID,
+				Layer:         graph.LayerSurface,
+				Kind:          "cli_cmd",
+				TrustBoundary: graph.TrustBoundaryLocalCLI,
+				Name:          fullCmd,
+				File:          pf.relPath,
+				StartLine:     line,
+				EndLine:       line,
 			})
 			gb.linkCaseBodyTarget(entryID, pf, cc.Body, line, nil)
 		}

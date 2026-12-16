@@ -356,7 +356,10 @@ func collectSliceBoundaryFindings(base, head *graph.ArchGraph, diffRes *graphDif
 			}
 
 			sev := SeverityHigh
-			if isNetworkOrToolSurface(hsl.Entrypoint.Kind) &&
+			if (hsl.Entrypoint.TrustBoundary == graph.TrustBoundaryNetworkHTTP ||
+				hsl.Entrypoint.TrustBoundary == graph.TrustBoundaryNetworkGRPC ||
+				hsl.Entrypoint.TrustBoundary == graph.TrustBoundaryMCPTool ||
+				isNetworkOrToolSurface(hsl.Entrypoint.Kind)) &&
 				(target.SinkClass == graph.SinkExec || target.SinkClass == graph.SinkSQL || target.SinkClass == graph.SinkSSRF) {
 				sev = SeverityCritical
 			}
@@ -754,4 +757,171 @@ func compareFindings(a, b TrustFinding) int {
 		return 1
 	}
 	return 0
+}
+
+func lineSuffixedPrefix(n graph.Node) (string, bool) {
+	if n.Kind != "handler" && n.Layer != graph.LayerSink {
+		return "", false
+	}
+	idx := strings.LastIndexByte(n.ID, ':')
+	if idx <= 0 {
+		return "", false
+	}
+	return n.ID[:idx], true
+}
+
+// FilterByTrustTier returns a DeltaGraph view filtered to entrypoints, reachable nodes,
+// and trust-boundary findings matching tier. When tier is TrustTierAll (or empty), d is returned unchanged.
+func (d *DeltaGraph) FilterByTrustTier(tier graph.TrustTier) (*DeltaGraph, error) {
+	if d == nil {
+		return nil, fmt.Errorf("delta graph is nil")
+	}
+	if tier != "" && !tier.Valid() {
+		return nil, fmt.Errorf("invalid trust tier %q", tier)
+	}
+	if tier == "" || tier == graph.TrustTierAll {
+		return d, nil
+	}
+
+	var filteredGraph *graph.ArchGraph
+	if d.Graph != nil {
+		var err error
+		filteredGraph, err = d.Graph.FilterByTrustTier(tier)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	keptNodeIDs := make(map[string]bool)
+	keptRemovedIDs := make(map[string]bool)
+	if filteredGraph != nil {
+		for _, n := range filteredGraph.Nodes {
+			keptNodeIDs[n.ID] = true
+			if n.DiffState == graph.DiffRemoved {
+				keptRemovedIDs[n.ID] = true
+			}
+		}
+	}
+
+	// Also build lookup from original overlay nodes to inspect surface nodes cleanly.
+	origNodeByID := make(map[string]graph.Node)
+	if d.Graph != nil {
+		for _, n := range d.Graph.Nodes {
+			origNodeByID[n.ID] = n
+		}
+	}
+
+	filteredRemovedNodes := make([]graph.Node, 0, len(d.RemovedNodes))
+	for _, rn := range d.RemovedNodes {
+		keep := keptRemovedIDs[rn.ID] || keptRemovedIDs["removed:"+rn.ID]
+		if !keep && rn.Layer == graph.LayerSurface {
+			keep = graph.ClassifyTrustBoundary(rn).MatchesTier(tier)
+		}
+		if keep {
+			filteredRemovedNodes = append(filteredRemovedNodes, cloneNode(rn))
+			keptRemovedIDs[rn.ID] = true
+		}
+	}
+
+	keptShiftedPrefixes := make(map[string]bool)
+	if filteredGraph != nil {
+		for _, n := range filteredGraph.Nodes {
+			if p, ok := lineSuffixedPrefix(n); ok {
+				keptShiftedPrefixes[p] = true
+			}
+		}
+	}
+	idKept := func(id string) bool {
+		if keptNodeIDs[id] || keptRemovedIDs[id] {
+			return true
+		}
+		if idx := strings.LastIndexByte(id, ':'); idx > 0 {
+			if keptShiftedPrefixes[id[:idx]] {
+				return true
+			}
+		}
+		return false
+	}
+
+	filteredRemovedEdges := make([]graph.Edge, 0, len(d.RemovedEdges))
+	for _, re := range d.RemovedEdges {
+		if idKept(re.From) && idKept(re.To) {
+			filteredRemovedEdges = append(filteredRemovedEdges, cloneEdge(re))
+		}
+	}
+
+	findingMatchesTier := func(f TrustFinding) bool {
+		if f.EntrypointID != "" {
+			if ep, ok := origNodeByID[f.EntrypointID]; ok && ep.Layer == graph.LayerSurface {
+				return graph.ClassifyTrustBoundary(ep).MatchesTier(tier)
+			}
+			if tb := graph.ClassifyTrustBoundary(graph.Node{ID: f.EntrypointID, Layer: graph.LayerSurface}); tb != "" {
+				return tb.MatchesTier(tier)
+			}
+			return keptNodeIDs[f.EntrypointID] || keptRemovedIDs[f.EntrypointID]
+		}
+		if f.NodeID != "" {
+			if n, ok := origNodeByID[f.NodeID]; ok && n.Layer == graph.LayerSurface {
+				return graph.ClassifyTrustBoundary(n).MatchesTier(tier)
+			}
+			if tb := graph.ClassifyTrustBoundary(graph.Node{ID: f.NodeID, Layer: graph.LayerSurface}); tb != "" {
+				return tb.MatchesTier(tier)
+			}
+			return keptNodeIDs[f.NodeID] || keptRemovedIDs[f.NodeID]
+		}
+		return false
+	}
+
+	filteredFindings := make([]TrustFinding, 0, len(d.Findings))
+	for _, f := range d.Findings {
+		if findingMatchesTier(f) {
+			filteredFindings = append(filteredFindings, f)
+		}
+	}
+
+	var summary DiffSummary
+	if filteredGraph != nil {
+		for _, n := range filteredGraph.Nodes {
+			switch n.DiffState {
+			case graph.DiffAdded:
+				summary.AddedNodes++
+			case graph.DiffModified:
+				summary.ModifiedNodes++
+			}
+		}
+		for _, e := range filteredGraph.Edges {
+			switch e.DiffState {
+			case graph.DiffAdded:
+				summary.AddedEdges++
+			case graph.DiffModified:
+				summary.ModifiedEdges++
+			}
+		}
+	}
+	summary.RemovedNodes = len(filteredRemovedNodes)
+	summary.RemovedEdges = len(filteredRemovedEdges)
+	summary.TotalFindings = len(filteredFindings)
+	for _, f := range filteredFindings {
+		switch f.Kind {
+		case FindingNewUnguardedPath:
+			summary.NewUnguardedPaths++
+		case FindingRemovedControl:
+			summary.RemovedControlsCount++
+		}
+	}
+
+	return &DeltaGraph{
+		SchemaVersion: d.SchemaVersion,
+		RepoName:      d.RepoName,
+		BaseRef:       d.BaseRef,
+		BaseCommit:    d.BaseCommit,
+		HeadRef:       d.HeadRef,
+		ChangedFiles:  append([]ChangedFile(nil), d.ChangedFiles...),
+		Graph:         filteredGraph,
+		RemovedNodes:  filteredRemovedNodes,
+		RemovedEdges:  filteredRemovedEdges,
+		Findings:      filteredFindings,
+		Summary:       summary,
+		Warnings:      append([]string(nil), d.Warnings...),
+	}, nil
 }

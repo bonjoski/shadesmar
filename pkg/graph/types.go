@@ -3,6 +3,7 @@ package graph
 import (
 	"fmt"
 	"slices"
+	"strings"
 )
 
 const (
@@ -107,11 +108,129 @@ func (d DiffState) Valid() bool {
 	}
 }
 
+// TrustBoundary classifies the exposure boundary of a LayerSurface entrypoint or FeatureSlice.
+type TrustBoundary string
+
+const (
+	TrustBoundaryNetworkHTTP TrustBoundary = "network_http"
+	TrustBoundaryNetworkGRPC TrustBoundary = "network_grpc"
+	TrustBoundaryMCPTool     TrustBoundary = "mcp_tool"
+	TrustBoundaryLocalCLI    TrustBoundary = "local_cli"
+)
+
+// Valid reports whether t is unset or a recognized trust boundary.
+func (t TrustBoundary) Valid() bool {
+	switch t {
+	case "", TrustBoundaryNetworkHTTP, TrustBoundaryNetworkGRPC, TrustBoundaryMCPTool, TrustBoundaryLocalCLI:
+		return true
+	default:
+		return false
+	}
+}
+
+// Rank returns the security prioritization rank of t (lower means higher exposure risk).
+func (t TrustBoundary) Rank() int {
+	switch t {
+	case TrustBoundaryNetworkHTTP:
+		return 0
+	case TrustBoundaryNetworkGRPC:
+		return 1
+	case TrustBoundaryMCPTool:
+		return 2
+	case TrustBoundaryLocalCLI:
+		return 3
+	default:
+		return 4
+	}
+}
+
+// TrustTier identifies a high-level trust-boundary filter group for CLI and UI triage.
+type TrustTier string
+
+const (
+	TrustTierAll     TrustTier = "all"
+	TrustTierNetwork TrustTier = "network"
+	TrustTierMCP     TrustTier = "mcp"
+	TrustTierCLI     TrustTier = "cli"
+)
+
+// Valid reports whether t is a recognized --trust-tier filter value.
+func (t TrustTier) Valid() bool {
+	switch t {
+	case TrustTierAll, TrustTierNetwork, TrustTierMCP, TrustTierCLI:
+		return true
+	default:
+		return false
+	}
+}
+
+// ParseTrustTier parses and validates a CLI or query trust-tier filter value.
+func ParseTrustTier(raw string) (TrustTier, error) {
+	norm := strings.ToLower(strings.TrimSpace(raw))
+	if norm == "" {
+		return TrustTierAll, nil
+	}
+	tier := TrustTier(norm)
+	if !tier.Valid() {
+		return "", fmt.Errorf("invalid trust tier %q (allowed: all, network, mcp, cli)", raw)
+	}
+	return tier, nil
+}
+
+// MatchesTier reports whether b falls within the requested TrustTier filter.
+func (b TrustBoundary) MatchesTier(tier TrustTier) bool {
+	switch tier {
+	case "", TrustTierAll:
+		return true
+	case TrustTierNetwork:
+		return b == TrustBoundaryNetworkHTTP || b == TrustBoundaryNetworkGRPC
+	case TrustTierMCP:
+		return b == TrustBoundaryMCPTool
+	case TrustTierCLI:
+		return b == TrustBoundaryLocalCLI
+	default:
+		return false
+	}
+}
+
+// ClassifyTrustBoundary derives the canonical TrustBoundary for a surface Node.
+func ClassifyTrustBoundary(n Node) TrustBoundary {
+	if n.TrustBoundary != "" && n.TrustBoundary.Valid() {
+		return n.TrustBoundary
+	}
+	if n.Layer != "" && n.Layer != LayerSurface {
+		return ""
+	}
+	switch n.Kind {
+	case "http_route":
+		return TrustBoundaryNetworkHTTP
+	case "grpc_service":
+		return TrustBoundaryNetworkGRPC
+	case "mcp_tool":
+		return TrustBoundaryMCPTool
+	case "cli_cmd":
+		return TrustBoundaryLocalCLI
+	}
+	switch {
+	case strings.HasPrefix(n.ID, "surface:http:"):
+		return TrustBoundaryNetworkHTTP
+	case strings.HasPrefix(n.ID, "surface:grpc:"):
+		return TrustBoundaryNetworkGRPC
+	case strings.HasPrefix(n.ID, "surface:mcp:"):
+		return TrustBoundaryMCPTool
+	case strings.HasPrefix(n.ID, "surface:cli:"):
+		return TrustBoundaryLocalCLI
+	default:
+		return ""
+	}
+}
+
 // Node represents a component in one of the four architectural layers.
 type Node struct {
 	ID                   string            `json:"id"`
 	Layer                Layer             `json:"layer"`
 	Kind                 string            `json:"kind"`
+	TrustBoundary        TrustBoundary     `json:"trust_boundary,omitempty"`
 	SinkClass            SinkClass         `json:"sink_class,omitempty"`
 	Name                 string            `json:"name"`
 	File                 string            `json:"file"`
@@ -135,11 +254,12 @@ type Edge struct {
 
 // FeatureSlice captures an entrypoint-scoped causal slice across all four layers.
 type FeatureSlice struct {
-	FeatureID          string `json:"feature_id"`
-	Entrypoint         Node   `json:"entrypoint"`
-	Nodes              []Node `json:"nodes"`
-	Edges              []Edge `json:"edges"`
-	UnguardedSinkCount int    `json:"unguarded_sink_count"`
+	FeatureID          string        `json:"feature_id"`
+	TrustBoundary      TrustBoundary `json:"trust_boundary,omitempty"`
+	Entrypoint         Node          `json:"entrypoint"`
+	Nodes              []Node        `json:"nodes"`
+	Edges              []Edge        `json:"edges"`
+	UnguardedSinkCount int           `json:"unguarded_sink_count"`
 }
 
 // ArchGraph is the canonical architecture and security graph emitted by Shadesmar.
@@ -185,6 +305,9 @@ func (g *ArchGraph) Normalize() {
 			g.Slices[i].Edges = []Edge{}
 		}
 		normalizeNode(&g.Slices[i].Entrypoint)
+		if g.Slices[i].TrustBoundary == "" {
+			g.Slices[i].TrustBoundary = ClassifyTrustBoundary(g.Slices[i].Entrypoint)
+		}
 		for j := range g.Slices[i].Nodes {
 			normalizeNode(&g.Slices[i].Nodes[j])
 		}
@@ -243,6 +366,9 @@ func (g *ArchGraph) Validate() error {
 		}
 		if len(sl.Edges) > MaxSliceEdges {
 			return fmt.Errorf("slice %q edge count %d exceeds MaxSliceEdges (%d)", sl.FeatureID, len(sl.Edges), MaxSliceEdges)
+		}
+		if !sl.TrustBoundary.Valid() {
+			return fmt.Errorf("slice %q has invalid trust_boundary %q", sl.FeatureID, sl.TrustBoundary)
 		}
 		if err := validateNode(sl.Entrypoint); err != nil {
 			return fmt.Errorf("slice %q entrypoint: %w", sl.FeatureID, err)
@@ -303,10 +429,16 @@ func validateNode(n Node) error {
 	if !n.DiffState.Valid() {
 		return fmt.Errorf("node %q has invalid diff_state %q", n.ID, n.DiffState)
 	}
+	if !n.TrustBoundary.Valid() {
+		return fmt.Errorf("node %q has invalid trust_boundary %q", n.ID, n.TrustBoundary)
+	}
 	return nil
 }
 
 func normalizeNode(n *Node) {
+	if n.Layer == LayerSurface && n.TrustBoundary == "" {
+		n.TrustBoundary = ClassifyTrustBoundary(*n)
+	}
 	n.Controls = dedupSorted(n.Controls)
 	n.ReverseReachableFrom = dedupSorted(n.ReverseReachableFrom)
 }

@@ -307,11 +307,17 @@ func runDiff(args []string, stdout io.Writer) error {
 	base := fs.String("base", "", "base git ref to diff against (required)")
 	head := fs.String("head", "", "optional head git ref (defaults to working tree)")
 	asJSON := fs.Bool("json", false, "emit JSON output")
+	trustTierFlag := fs.String("trust-tier", string(graph.TrustTierAll), "filter findings and graph by surface trust tier (all|network|mcp|cli)")
 	failOnUnguarded := fs.Bool("fail-on-unguarded", false, "exit with code 10 if new unguarded paths or removed controls are detected")
 	if helpShown, err := parseFlags(fs, args, stdout); err != nil {
 		return err
 	} else if helpShown {
 		return nil
+	}
+
+	tier, err := parseCLITrustTier(*trustTierFlag)
+	if err != nil {
+		return err
 	}
 
 	if strings.TrimSpace(*base) == "" {
@@ -350,6 +356,17 @@ func runDiff(args []string, stdout io.Writer) error {
 			Message:  err.Error(),
 			Hint:     "verify --repo is a git repository and --base/--head refs exist",
 			ExitCode: exitFailClose,
+		}
+	}
+
+	if tier != graph.TrustTierAll {
+		delta, err = delta.FilterByTrustTier(tier)
+		if err != nil {
+			return &FixForwardError{
+				Code:     "ERR_TRUST_TIER_FILTER",
+				Message:  err.Error(),
+				ExitCode: exitFailClose,
+			}
 		}
 	}
 
@@ -440,10 +457,16 @@ func runExport(ctx context.Context, args []string, stdout io.Writer) error {
 	repo := fs.String("repo", ".", "path to local git repository")
 	asJSON := fs.Bool("json", true, "emit canonical ArchGraph JSON")
 	compact := fs.Bool("compact", false, "emit compact single-line JSON (useful for piping into coppermind)")
+	trustTierFlag := fs.String("trust-tier", string(graph.TrustTierAll), "filter exported graph by surface trust tier (all|network|mcp|cli)")
 	if helpShown, err := parseFlags(fs, args, stdout); err != nil {
 		return err
 	} else if helpShown {
 		return nil
+	}
+
+	tier, err := parseCLITrustTier(*trustTierFlag)
+	if err != nil {
+		return err
 	}
 	if !*asJSON {
 		return &FixForwardError{
@@ -457,6 +480,16 @@ func runExport(ctx context.Context, args []string, stdout io.Writer) error {
 	g, err := extractGraph(ctx, *repo)
 	if err != nil {
 		return err
+	}
+	if tier != graph.TrustTierAll {
+		g, err = g.FilterByTrustTier(tier)
+		if err != nil {
+			return &FixForwardError{
+				Code:     "ERR_TRUST_TIER_FILTER",
+				Message:  err.Error(),
+				ExitCode: exitFailClose,
+			}
+		}
 	}
 	if *compact {
 		return writeCompactJSON(stdout, g)
@@ -822,6 +855,19 @@ func validateOllamaHost(raw string) (string, error) {
 		}
 	}
 	return host, nil
+}
+
+func parseCLITrustTier(raw string) (graph.TrustTier, error) {
+	tier, err := graph.ParseTrustTier(raw)
+	if err != nil {
+		return "", &FixForwardError{
+			Code:     "ERR_INVALID_TRUST_TIER",
+			Message:  err.Error(),
+			Hint:     "allowed values: all, network, mcp, cli",
+			ExitCode: exitUsage,
+		}
+	}
+	return tier, nil
 }
 
 func writeJSON(w io.Writer, v any) error {

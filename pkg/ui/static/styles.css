@@ -403,6 +403,69 @@ body {
   font-weight: 700;
 }
 
+.trust-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.65rem;
+}
+
+.trust-tier-group {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 0.25rem;
+  padding: 0.2rem;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg-elevated);
+}
+
+.tier-btn,
+.tier-toggle-btn {
+  appearance: none;
+  min-block-size: 30px;
+  padding: 0.3rem 0.75rem;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-muted);
+  font: inherit;
+  font-size: 0.8rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.tier-toggle-btn {
+  border-color: var(--border);
+  background: var(--bg-elevated);
+}
+
+.tier-btn:hover,
+.tier-toggle-btn:hover {
+  color: var(--text);
+  background: rgba(255, 255, 255, 0.05);
+}
+
+.tier-btn[aria-pressed="true"],
+.tier-toggle-btn[aria-pressed="true"] {
+  color: var(--accent);
+  border-color: rgba(56, 189, 248, 0.45);
+  background: var(--accent-soft);
+}
+
+.nav-group-header {
+  list-style: none;
+  margin-block-start: 0.45rem;
+  padding: 0.2rem 0.35rem;
+  font-size: 0.72rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--text-muted);
+  border-block-end: 1px solid var(--border);
+}
+
 .mode-banner {
   display: flex;
   flex-wrap: wrap;

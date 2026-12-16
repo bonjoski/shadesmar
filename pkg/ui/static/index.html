@@ -94,6 +94,16 @@
         </div>
       </section>
 
+      <div class="trust-toolbar">
+        <div class="trust-tier-group" role="group" aria-label="Trust tier filter">
+          <button type="button" class="tier-btn" data-tier="all" aria-pressed="true">All Tiers</button>
+          <button type="button" class="tier-btn" data-tier="network" aria-pressed="false">Network</button>
+          <button type="button" class="tier-btn" data-tier="mcp" aria-pressed="false">MCP</button>
+          <button type="button" class="tier-btn" data-tier="cli" aria-pressed="false">CLI</button>
+        </div>
+        <button type="button" id="group-trust-btn" class="tier-toggle-btn" aria-pressed="true">Group by Trust Tier</button>
+      </div>
+
       <section id="mode-banner" class="mode-banner" aria-live="polite" hidden>
         <div class="mode-banner-text">
           <strong id="mode-banner-title"></strong>

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"go/ast"
+	"go/build/constraint"
 	"go/parser"
 	"go/scanner"
 	"go/token"
@@ -205,13 +206,14 @@ func collectGoFiles(ctx context.Context, root *os.Root, req extract.Request, cfg
 }
 
 type parsedFile struct {
-	relPath string
-	pkgPath string
-	pkgName string
-	fset    *token.FileSet
-	file    *ast.File
-	types   *types.Info
-	imports map[string]string
+	relPath     string
+	pkgPath     string
+	pkgName     string
+	fset        *token.FileSet
+	file        *ast.File
+	types       *types.Info
+	imports     map[string]string
+	astVarTypes map[string]string
 }
 
 func buildSafeEnv() []string {
@@ -303,11 +305,39 @@ func loadGoPackages(ctx context.Context, root *os.Root, req extract.Request, all
 		warnings = append(warnings, fmt.Sprintf("go/packages fallback (%v)", loadErr))
 	}
 
+	modulePath := readGoModulePath(root)
+	dirToPkgPath := make(map[string]string)
+	cgoDegradedPkgs := make(map[string]bool)
+
+	recordPkgDir := func(files []string, pkgPath string) {
+		if pkgPath == "" {
+			return
+		}
+		for _, f := range files {
+			if rel, ok := toAllowedRelPath(f, rootDir, evalRoot, allowedFiles); ok {
+				dirToPkgPath[filepath.ToSlash(filepath.Dir(rel))] = pkgPath
+			}
+		}
+	}
+
 	byRel := make(map[string]*parsedFile)
 	for _, pkg := range pkgs {
+		recordPkgDir(pkg.GoFiles, pkg.PkgPath)
+		recordPkgDir(pkg.CompiledGoFiles, pkg.PkgPath)
+		recordPkgDir(pkg.IgnoredFiles, pkg.PkgPath)
+
+		var pkgHasCGoErr bool
 		for _, pkgErr := range pkg.Errors {
-			warnings = append(warnings, fmt.Sprintf("%s: %s", pkg.PkgPath, pkgErr.Msg))
+			if isCGoImportOrSymbolError(pkgErr.Msg) {
+				pkgHasCGoErr = true
+			} else if !isBuildConstraintExcludeError(pkgErr.Msg) {
+				warnings = append(warnings, fmt.Sprintf("%s: %s", pkg.PkgPath, pkgErr.Msg))
+			}
 		}
+		if pkgHasCGoErr && pkg.PkgPath != "" {
+			cgoDegradedPkgs[pkg.PkgPath] = true
+		}
+
 		for i, astFile := range pkg.Syntax {
 			if astFile == nil || pkg.Fset == nil {
 				continue
@@ -329,6 +359,9 @@ func loadGoPackages(ctx context.Context, root *os.Root, req extract.Request, all
 			if pkgName == "" && astFile.Name != nil {
 				pkgName = astFile.Name.Name
 			}
+			if hasCGoMarkers(astFile) && pkg.PkgPath != "" {
+				cgoDegradedPkgs[pkg.PkgPath] = true
+			}
 			byRel[rel] = &parsedFile{
 				relPath: rel,
 				pkgPath: pkg.PkgPath,
@@ -341,7 +374,7 @@ func loadGoPackages(ctx context.Context, root *os.Root, req extract.Request, all
 		}
 	}
 
-	// Parse any remaining allowed files via os.Root fallback (e.g., repos without go.mod).
+	// Parse any remaining allowed files via os.Root fallback (e.g., CGo files under CGO_ENABLED=0 or repos without go.mod).
 	sortedAllowed := make([]string, 0, len(allowedFiles))
 	for rel := range allowedFiles {
 		sortedAllowed = append(sortedAllowed, rel)
@@ -357,7 +390,24 @@ func loadGoPackages(ctx context.Context, root *os.Root, req extract.Request, all
 			warnings = append(warnings, fmt.Sprintf("parse %s: %v", rel, err))
 			continue
 		}
+		pf.pkgPath = inferFallbackPkgPath(rel, pf.pkgName, modulePath, dirToPkgPath)
+		if hasCGoMarkers(pf.file) {
+			cgoDegradedPkgs[pf.pkgPath] = true
+		}
 		byRel[rel] = pf
+	}
+
+	if len(cgoDegradedPkgs) > 0 {
+		sortedPkgs := make([]string, 0, len(cgoDegradedPkgs))
+		for p := range cgoDegradedPkgs {
+			if p != "" {
+				sortedPkgs = append(sortedPkgs, p)
+			}
+		}
+		slices.Sort(sortedPkgs)
+		for _, p := range sortedPkgs {
+			warnings = append(warnings, fmt.Sprintf("cgo_degraded:%s: retained AST extraction under CGO_ENABLED=0 and GOPACKAGESDRIVER=off", p))
+		}
 	}
 
 	out := make([]*parsedFile, 0, len(byRel))
@@ -367,6 +417,87 @@ func loadGoPackages(ctx context.Context, root *os.Root, req extract.Request, all
 		}
 	}
 	return out, warnings, nil
+}
+
+func readGoModulePath(root *os.Root) string {
+	info, err := root.Lstat("go.mod")
+	if err != nil || info.Mode()&fs.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return ""
+	}
+	f, err := root.Open("go.mod")
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+
+	raw, err := io.ReadAll(io.LimitReader(f, graph.MaxConfigBytes+1))
+	if err != nil || int64(len(raw)) > graph.MaxConfigBytes {
+		return ""
+	}
+	for _, line := range strings.Split(string(raw), "\n") {
+		if idx := strings.Index(line, "//"); idx >= 0 {
+			line = line[:idx]
+		}
+		fields := strings.Fields(line)
+		if len(fields) >= 2 && fields[0] == "module" {
+			mod := strings.Trim(fields[1], "\"`")
+			return strings.TrimSpace(mod)
+		}
+	}
+	return ""
+}
+
+func inferFallbackPkgPath(rel, pkgName, modulePath string, dirToPkgPath map[string]string) string {
+	relDir := filepath.ToSlash(filepath.Dir(rel))
+	if p, ok := dirToPkgPath[relDir]; ok && p != "" {
+		return p
+	}
+	if modulePath != "" {
+		if relDir == "." || relDir == "" {
+			return modulePath
+		}
+		return modulePath + "/" + relDir
+	}
+	return pkgName
+}
+
+func isCGoImportOrSymbolError(msg string) bool {
+	lower := strings.ToLower(msg)
+	return strings.Contains(lower, "could not import c") ||
+		strings.Contains(lower, "no metadata for c") ||
+		strings.Contains(lower, "cgo files not allowed") ||
+		strings.Contains(lower, "undefined: c")
+}
+
+func isBuildConstraintExcludeError(msg string) bool {
+	return strings.Contains(strings.ToLower(msg), "build constraints exclude all go files")
+}
+
+func hasCGoMarkers(f *ast.File) bool {
+	if f == nil {
+		return false
+	}
+	for _, imp := range f.Imports {
+		if imp.Path == nil {
+			continue
+		}
+		if p, err := strconv.Unquote(imp.Path.Value); err == nil && p == "C" {
+			return true
+		}
+	}
+	for _, cg := range f.Comments {
+		if cg.Pos() > f.Package {
+			break
+		}
+		for _, c := range cg.List {
+			if expr, err := constraint.Parse(c.Text); err == nil {
+				if !expr.Eval(func(tag string) bool { return tag != "cgo" }) {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 func toAllowedRelPath(absPath, rootDir, evalRoot string, allowed map[string]bool) (string, bool) {
@@ -508,7 +639,14 @@ func newGraphBuilder(cfg Config, files []*parsedFile, warnings []string) *graphB
 
 func (gb *graphBuilder) indexFunctions() {
 	for _, pf := range gb.files {
+		if pf.astVarTypes == nil {
+			pf.astVarTypes = make(map[string]string)
+		}
 		for _, decl := range pf.file.Decls {
+			if gd, ok := decl.(*ast.GenDecl); ok && gd.Tok == token.VAR {
+				indexASTVarDecls(pf, "", gd)
+				continue
+			}
 			fd, ok := decl.(*ast.FuncDecl)
 			if !ok || fd.Name == nil {
 				continue
@@ -518,6 +656,8 @@ func (gb *graphBuilder) indexFunctions() {
 			short := makeFuncKey("", recv, fd.Name.Name)
 			start := pf.fset.Position(fd.Pos()).Line
 			end := pf.fset.Position(fd.End()).Line
+
+			indexASTFuncVarTypes(pf, key, fd)
 
 			def := &funcDef{
 				key:       key,
@@ -536,6 +676,147 @@ func (gb *graphBuilder) indexFunctions() {
 			}
 		}
 	}
+}
+
+func indexASTVarDecls(pf *parsedFile, scopeKey string, gd *ast.GenDecl) {
+	if pf == nil || gd == nil {
+		return
+	}
+	for _, spec := range gd.Specs {
+		vs, ok := spec.(*ast.ValueSpec)
+		if !ok {
+			continue
+		}
+		typeHint := resolveASTTypeExpr(pf, vs.Type)
+		for i, name := range vs.Names {
+			if name == nil || name.Name == "_" {
+				continue
+			}
+			hint := typeHint
+			if hint == "" && i < len(vs.Values) {
+				hint = resolveASTValueExprType(pf, vs.Values[i])
+			}
+			if hint != "" {
+				pf.astVarTypes[scopeKey+"|"+name.Name] = hint
+			}
+		}
+	}
+}
+
+func indexASTFuncVarTypes(pf *parsedFile, scopeKey string, fd *ast.FuncDecl) {
+	if pf == nil || fd == nil {
+		return
+	}
+	recordFieldList := func(fl *ast.FieldList) {
+		if fl == nil {
+			return
+		}
+		for _, field := range fl.List {
+			hint := resolveASTTypeExpr(pf, field.Type)
+			if hint == "" {
+				continue
+			}
+			for _, name := range field.Names {
+				if name != nil && name.Name != "_" {
+					pf.astVarTypes[scopeKey+"|"+name.Name] = hint
+				}
+			}
+		}
+	}
+	recordFieldList(fd.Recv)
+	if fd.Type != nil {
+		recordFieldList(fd.Type.Params)
+	}
+	if fd.Body == nil {
+		return
+	}
+	ast.Inspect(fd.Body, func(n ast.Node) bool {
+		switch s := n.(type) {
+		case *ast.DeclStmt:
+			if gd, ok := s.Decl.(*ast.GenDecl); ok && gd.Tok == token.VAR {
+				indexASTVarDecls(pf, scopeKey, gd)
+			}
+		case *ast.AssignStmt:
+			if len(s.Lhs) > 0 && len(s.Rhs) == 1 {
+				// Handle two-value assignment: root, err := os.OpenRoot(...)
+				if hint := resolveASTValueExprType(pf, s.Rhs[0]); hint != "" {
+					if id, ok := s.Lhs[0].(*ast.Ident); ok && id.Name != "_" {
+						pf.astVarTypes[scopeKey+"|"+id.Name] = hint
+					}
+				}
+				return true
+			}
+			for i, lhs := range s.Lhs {
+				if i >= len(s.Rhs) {
+					continue
+				}
+				id, ok := lhs.(*ast.Ident)
+				if !ok || id.Name == "_" {
+					continue
+				}
+				if hint := resolveASTValueExprType(pf, s.Rhs[i]); hint != "" {
+					pf.astVarTypes[scopeKey+"|"+id.Name] = hint
+				}
+			}
+		}
+		return true
+	})
+}
+
+func resolveASTTypeExpr(pf *parsedFile, expr ast.Expr) string {
+	if expr == nil {
+		return ""
+	}
+	switch t := expr.(type) {
+	case *ast.StarExpr:
+		if inner := resolveASTTypeExpr(pf, t.X); inner != "" {
+			return "*" + inner
+		}
+	case *ast.Ident:
+		if pf != nil && pf.pkgPath != "" {
+			return pf.pkgPath + "." + t.Name
+		}
+		return t.Name
+	case *ast.SelectorExpr:
+		if id, ok := t.X.(*ast.Ident); ok && t.Sel != nil {
+			if pf != nil {
+				if imp, ok := pf.imports[id.Name]; ok {
+					return imp + "." + t.Sel.Name
+				}
+			}
+			return id.Name + "." + t.Sel.Name
+		}
+	}
+	return ""
+}
+
+func resolveASTValueExprType(pf *parsedFile, expr ast.Expr) string {
+	expr = unwrapParens(expr)
+	switch v := expr.(type) {
+	case *ast.UnaryExpr:
+		if v.Op == token.AND {
+			if inner := resolveASTValueExprType(pf, v.X); inner != "" && !strings.HasPrefix(inner, "*") {
+				return "*" + inner
+			}
+		}
+	case *ast.CompositeLit:
+		return resolveASTTypeExpr(pf, v.Type)
+	case *ast.CallExpr:
+		if sel, ok := v.Fun.(*ast.SelectorExpr); ok && sel.Sel != nil {
+			if id, ok := sel.X.(*ast.Ident); ok && pf != nil {
+				imp := pf.imports[id.Name]
+				switch {
+				case imp == "os" && sel.Sel.Name == "OpenRoot":
+					return "*os.Root"
+				case imp == "net/http" && sel.Sel.Name == "NewServeMux":
+					return "*net/http.ServeMux"
+				case imp == "database/sql" && sel.Sel.Name == "Open":
+					return "*database/sql.DB"
+				}
+			}
+		}
+	}
+	return ""
 }
 
 func receiverTypeName(recv *ast.FieldList) string {
@@ -958,13 +1239,14 @@ func (gb *graphBuilder) tryExtractHTTPRoute(pf *parsedFile, owner *ast.FuncDecl,
 	line := pf.fset.Position(call.Pos()).Line
 	entryID := fmt.Sprintf("surface:http:%s:%s:%d", label, pf.relPath, line)
 	entryNode := graph.Node{
-		ID:        entryID,
-		Layer:     graph.LayerSurface,
-		Kind:      "http_route",
-		Name:      label,
-		File:      pf.relPath,
-		StartLine: line,
-		EndLine:   line,
+		ID:            entryID,
+		Layer:         graph.LayerSurface,
+		Kind:          "http_route",
+		TrustBoundary: graph.TrustBoundaryNetworkHTTP,
+		Name:          label,
+		File:          pf.relPath,
+		StartLine:     line,
+		EndLine:       line,
 	}
 	gb.addNode(entryNode)
 
@@ -1030,13 +1312,14 @@ func (gb *graphBuilder) tryExtractCobraCommand(pf *parsedFile, lit *ast.Composit
 func (gb *graphBuilder) emitCLIEntrypoint(pf *parsedFile, cmdName string, line int, owner *ast.FuncDecl, runExpr ast.Expr, mws []middlewareRef) {
 	entryID := fmt.Sprintf("surface:cli:%s:%s:%d", cmdName, pf.relPath, line)
 	gb.addNode(graph.Node{
-		ID:        entryID,
-		Layer:     graph.LayerSurface,
-		Kind:      "cli_cmd",
-		Name:      cmdName,
-		File:      pf.relPath,
-		StartLine: line,
-		EndLine:   line,
+		ID:            entryID,
+		Layer:         graph.LayerSurface,
+		Kind:          "cli_cmd",
+		TrustBoundary: graph.TrustBoundaryLocalCLI,
+		Name:          cmdName,
+		File:          pf.relPath,
+		StartLine:     line,
+		EndLine:       line,
 	})
 	if runExpr != nil {
 		gb.linkEntrypointTarget(entryID, pf, runExpr, mws)
@@ -1057,13 +1340,14 @@ func (gb *graphBuilder) tryExtractGRPCServer(pf *parsedFile, call *ast.CallExpr,
 	line := pf.fset.Position(call.Pos()).Line
 	entryID := fmt.Sprintf("surface:grpc:%s:%s:%d", sel, pf.relPath, line)
 	gb.addNode(graph.Node{
-		ID:        entryID,
-		Layer:     graph.LayerSurface,
-		Kind:      "grpc_service",
-		Name:      sel,
-		File:      pf.relPath,
-		StartLine: line,
-		EndLine:   line,
+		ID:            entryID,
+		Layer:         graph.LayerSurface,
+		Kind:          "grpc_service",
+		TrustBoundary: graph.TrustBoundaryNetworkGRPC,
+		Name:          sel,
+		File:          pf.relPath,
+		StartLine:     line,
+		EndLine:       line,
 	})
 
 	implPkg, implType := gb.inferExprType(pf, call.Args[1])
@@ -1097,13 +1381,14 @@ func (gb *graphBuilder) tryExtractMCPTool(pf *parsedFile, call *ast.CallExpr, se
 	line := pf.fset.Position(call.Pos()).Line
 	entryID := fmt.Sprintf("surface:mcp:%s:%s:%d", toolName, pf.relPath, line)
 	gb.addNode(graph.Node{
-		ID:        entryID,
-		Layer:     graph.LayerSurface,
-		Kind:      "mcp_tool",
-		Name:      toolName,
-		File:      pf.relPath,
-		StartLine: line,
-		EndLine:   line,
+		ID:            entryID,
+		Layer:         graph.LayerSurface,
+		Kind:          "mcp_tool",
+		TrustBoundary: graph.TrustBoundaryMCPTool,
+		Name:          toolName,
+		File:          pf.relPath,
+		StartLine:     line,
+		EndLine:       line,
 	})
 	if len(call.Args) >= 2 {
 		gb.linkEntrypointTarget(entryID, pf, call.Args[len(call.Args)-1], mws)
@@ -1164,7 +1449,7 @@ func (gb *graphBuilder) linkEntrypointTarget(entryID string, pf *parsedFile, tar
 			Controls:  controls,
 		})
 		accControls := gb.connectChain(entryID, domID, mws, controls)
-		gb.traceBlock(pf, fl.Body, domID, accControls, map[string]bool{}, 0)
+		gb.traceBlock(pf, "", fl.Body, domID, accControls, map[string]bool{}, 0)
 		return
 	}
 
@@ -1188,7 +1473,7 @@ func (gb *graphBuilder) linkEntrypointToDef(entryID string, def *funcDef, mws []
 	})
 	accControls := gb.connectChain(entryID, domID, mws, controls)
 	visited := map[string]bool{traceVisitKey(def.key, len(accControls) == 0): true}
-	gb.traceBlock(def.pf, def.decl.Body, domID, accControls, visited, 0)
+	gb.traceBlock(def.pf, def.key, def.decl.Body, domID, accControls, visited, 0)
 }
 
 func (gb *graphBuilder) connectChain(entryID, targetID string, mws []middlewareRef, targetControls []string) []string {
@@ -1242,9 +1527,28 @@ func (gb *graphBuilder) collectInlineControls(pf *parsedFile, body *ast.BlockStm
 	return controls
 }
 
-func (gb *graphBuilder) traceBlock(pf *parsedFile, body *ast.BlockStmt, callerID string, inheritedControls []string, visited map[string]bool, depth int) {
+func (gb *graphBuilder) enclosingFuncKey(pf *parsedFile, pos token.Pos) string {
+	if pf == nil || !pos.IsValid() {
+		return ""
+	}
+	for _, decl := range pf.file.Decls {
+		fd, ok := decl.(*ast.FuncDecl)
+		if !ok || fd.Name == nil {
+			continue
+		}
+		if pos >= fd.Pos() && pos <= fd.End() {
+			return makeFuncKey(pf.pkgPath, receiverTypeName(fd.Recv), fd.Name.Name)
+		}
+	}
+	return ""
+}
+
+func (gb *graphBuilder) traceBlock(pf *parsedFile, ownerKey string, body *ast.BlockStmt, callerID string, inheritedControls []string, visited map[string]bool, depth int) {
 	if body == nil || depth > maxCallDepth {
 		return
+	}
+	if ownerKey == "" {
+		ownerKey = gb.enclosingFuncKey(pf, body.Pos())
 	}
 	ast.Inspect(body, func(n ast.Node) bool {
 		switch x := n.(type) {
@@ -1280,7 +1584,7 @@ func (gb *graphBuilder) traceBlock(pf *parsedFile, body *ast.BlockStmt, callerID
 				})
 			}
 		case *ast.CallExpr:
-			pkgPath, recvType, sel := gb.resolveCallSignature(pf, x)
+			pkgPath, recvType, sel := gb.resolveCallSignatureInScope(pf, ownerKey, x)
 			if isNoisePackage(pkgPath) {
 				return true
 			}
@@ -1314,11 +1618,12 @@ func (gb *graphBuilder) traceBlock(pf *parsedFile, body *ast.BlockStmt, callerID
 			if sinkClass, sinkBadges, ok := classifySink(pkgPath, recvType, sel, firstLit, hasFirstLit, gb.cfg); ok {
 				line := pf.fset.Position(x.Pos()).Line
 				sinkLabel := sel
-				if pkgPath != "" {
-					sinkLabel = pkgPath + "." + sel
-				} else if recvType != "" {
+				if recvType != "" {
 					sinkLabel = recvType + "." + sel
+				} else if pkgPath != "" {
+					sinkLabel = pkgPath + "." + sel
 				}
+				sinkMeta := classifySinkMetadata(pkgPath, recvType, sel)
 				sinkID := fmt.Sprintf("sink:%s:%s:%s:%d", sinkClass, sinkLabel, pf.relPath, line)
 				gb.addNode(graph.Node{
 					ID:        sinkID,
@@ -1330,6 +1635,7 @@ func (gb *graphBuilder) traceBlock(pf *parsedFile, body *ast.BlockStmt, callerID
 					StartLine: line,
 					EndLine:   line,
 					Controls:  sinkBadges,
+					Metadata:  sinkMeta,
 				})
 				allControls := append([]string(nil), inheritedControls...)
 				allControls = append(allControls, sinkBadges...)
@@ -1344,7 +1650,7 @@ func (gb *graphBuilder) traceBlock(pf *parsedFile, body *ast.BlockStmt, callerID
 			}
 
 			// Follow intra-repo function/method calls to LayerDomain nodes.
-			if callee := gb.resolveCallToFuncDef(pf, x); callee != nil {
+			if callee := gb.resolveCallToFuncDefInScope(pf, ownerKey, x); callee != nil {
 				calleeID := "domain:" + callee.key
 				calleeControls := append(filterDomainControls(classifyControl(callee.name, gb.cfg)), gb.collectInlineControls(callee.pf, callee.decl.Body)...)
 				gb.addNode(graph.Node{
@@ -1368,7 +1674,7 @@ func (gb *graphBuilder) traceBlock(pf *parsedFile, body *ast.BlockStmt, callerID
 				visitKey := traceVisitKey(callee.key, len(merged) == 0)
 				if !visited[visitKey] {
 					visited[visitKey] = true
-					gb.traceBlock(callee.pf, callee.decl.Body, calleeID, merged, visited, depth+1)
+					gb.traceBlock(callee.pf, callee.key, callee.decl.Body, calleeID, merged, visited, depth+1)
 				}
 			}
 		}
@@ -1394,7 +1700,7 @@ func (gb *graphBuilder) isTLSConfigComposite(pf *parsedFile, lit *ast.CompositeL
 		return false
 	}
 	if pf.types != nil {
-		if tv, ok := pf.types.Types[lit]; ok && tv.Type != nil {
+		if tv, ok := pf.types.Types[lit]; ok && isValidGoType(tv.Type) {
 			t := types.Unalias(tv.Type)
 			for {
 				ptr, ok := t.(*types.Pointer)
@@ -1699,12 +2005,26 @@ func (gb *graphBuilder) inspectTLSConfigLiteral(pf *parsedFile, body *ast.BlockS
 	return nil, false, true
 }
 
+func isValidGoType(t types.Type) bool {
+	if t == nil {
+		return false
+	}
+	if b, ok := t.(*types.Basic); ok && b.Kind() == types.Invalid {
+		return false
+	}
+	return !strings.Contains(t.String(), "invalid type")
+}
+
 func (gb *graphBuilder) resolveCallSignature(pf *parsedFile, call *ast.CallExpr) (pkgPath, recvType, sel string) {
+	return gb.resolveCallSignatureInScope(pf, "", call)
+}
+
+func (gb *graphBuilder) resolveCallSignatureInScope(pf *parsedFile, ownerKey string, call *ast.CallExpr) (pkgPath, recvType, sel string) {
 	switch fn := call.Fun.(type) {
 	case *ast.Ident:
 		sel = fn.Name
 		if pf.types != nil {
-			if obj := pf.types.Uses[fn]; obj != nil && obj.Pkg() != nil {
+			if obj := pf.types.Uses[fn]; obj != nil && obj.Pkg() != nil && isValidGoType(obj.Type()) {
 				pkgPath = obj.Pkg().Path()
 			}
 		}
@@ -1714,10 +2034,10 @@ func (gb *graphBuilder) resolveCallSignature(pf *parsedFile, call *ast.CallExpr)
 	case *ast.SelectorExpr:
 		sel = fn.Sel.Name
 		if pf.types != nil {
-			if obj := pf.types.Uses[fn.Sel]; obj != nil {
+			if obj := pf.types.Uses[fn.Sel]; obj != nil && isValidGoType(obj.Type()) {
 				if fnObj, ok := obj.(*types.Func); ok {
 					sig, _ := fnObj.Type().(*types.Signature)
-					if sig != nil && sig.Recv() != nil {
+					if sig != nil && sig.Recv() != nil && isValidGoType(sig.Recv().Type()) {
 						recvType = sig.Recv().Type().String()
 					}
 				}
@@ -1726,7 +2046,7 @@ func (gb *graphBuilder) resolveCallSignature(pf *parsedFile, call *ast.CallExpr)
 				}
 			}
 			if recvType == "" {
-				if tv, ok := pf.types.Types[fn.X]; ok && tv.Type != nil {
+				if tv, ok := pf.types.Types[fn.X]; ok && isValidGoType(tv.Type) {
 					recvType = tv.Type.String()
 				}
 			}
@@ -1735,8 +2055,20 @@ func (gb *graphBuilder) resolveCallSignature(pf *parsedFile, call *ast.CallExpr)
 			if impPath, exists := pf.imports[id.Name]; exists && pkgPath == "" {
 				pkgPath = impPath
 			}
+			if recvType == "" && pkgPath == "" && pf.astVarTypes != nil {
+				if ownerKey != "" {
+					recvType = pf.astVarTypes[ownerKey+"|"+id.Name]
+				}
+				if recvType == "" {
+					recvType = pf.astVarTypes["|"+id.Name]
+				}
+			}
 			if recvType == "" && pkgPath == "" {
 				recvType = id.Name
+			}
+		} else if recvType == "" && pkgPath == "" {
+			if hint := resolveASTValueExprType(pf, fn.X); hint != "" {
+				recvType = hint
 			}
 		}
 	}
@@ -1744,7 +2076,51 @@ func (gb *graphBuilder) resolveCallSignature(pf *parsedFile, call *ast.CallExpr)
 }
 
 func (gb *graphBuilder) resolveCallToFuncDef(pf *parsedFile, call *ast.CallExpr) *funcDef {
+	return gb.resolveCallToFuncDefInScope(pf, "", call)
+}
+
+func (gb *graphBuilder) resolveCallToFuncDefInScope(pf *parsedFile, ownerKey string, call *ast.CallExpr) *funcDef {
+	if selExpr, ok := call.Fun.(*ast.SelectorExpr); ok {
+		pkgPath, recvType, sel := gb.resolveCallSignatureInScope(pf, ownerKey, call)
+		cleanRecv := stripPkgFromType(recvType)
+		if pkgPath != "" {
+			if def := gb.funcsByKey[makeFuncKey(pkgPath, cleanRecv, sel)]; def != nil {
+				return def
+			}
+		}
+		// If AST var type gave us e.g. "*example.com/app/db.Store", extract package prefix too.
+		if recvType != "" {
+			if recvPkg := pkgFromASTType(recvType); recvPkg != "" {
+				if def := gb.funcsByKey[makeFuncKey(recvPkg, cleanRecv, sel)]; def != nil {
+					return def
+				}
+			}
+		}
+		short := makeFuncKey("", cleanRecv, sel)
+		if defs := gb.funcsByShort[short]; len(defs) == 1 {
+			return defs[0]
+		}
+		if defs := gb.funcsByShort[sel]; len(defs) == 1 {
+			return defs[0]
+		}
+		// Fallback for same-package selector where recvType wasn't resolved.
+		if pf.pkgPath != "" {
+			if def := gb.funcsByKey[makeFuncKey(pf.pkgPath, cleanRecv, sel)]; def != nil {
+				return def
+			}
+		}
+		_ = selExpr
+		return nil
+	}
 	return gb.resolveExprToFuncDef(pf, call.Fun)
+}
+
+func pkgFromASTType(t string) string {
+	t = strings.TrimPrefix(t, "*")
+	if idx := strings.LastIndex(t, "."); idx > 0 {
+		return t[:idx]
+	}
+	return ""
 }
 
 func (gb *graphBuilder) resolveExprToFuncDef(pf *parsedFile, expr ast.Expr) *funcDef {
@@ -1784,7 +2160,7 @@ func traceVisitKey(funcKey string, unguarded bool) string {
 
 func (gb *graphBuilder) inferExprType(pf *parsedFile, expr ast.Expr) (pkgPath, typeName string) {
 	if pf.types != nil {
-		if tv, ok := pf.types.Types[expr]; ok && tv.Type != nil {
+		if tv, ok := pf.types.Types[expr]; ok && isValidGoType(tv.Type) {
 			t := tv.Type
 			for {
 				ptr, ok := t.(*types.Pointer)

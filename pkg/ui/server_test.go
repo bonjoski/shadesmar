@@ -670,3 +670,70 @@ func mustJSONQuote(t *testing.T, s string) string {
 	}
 	return string(b)
 }
+
+func TestServerTrustTierQueryAndUIControls(t *testing.T) {
+	g := sampleTestGraph()
+	g.Nodes = append(g.Nodes,
+		graph.Node{ID: "surface:cli:admin", Layer: graph.LayerSurface, Kind: "cli_cmd", Name: "admin"},
+		graph.Node{ID: "sink:fs:cfg", Layer: graph.LayerSink, Kind: "sink", SinkClass: graph.SinkFS, Name: "os.ReadFile"},
+	)
+	g.Edges = append(g.Edges, graph.Edge{From: "surface:cli:admin", To: "sink:fs:cfg", Kind: graph.EdgeReadsWrites})
+
+	srv, err := NewServer(Config{Graph: g, InitialMode: "security"})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	defer func() { _ = srv.Close() }()
+
+	for _, tc := range []struct {
+		tier       string
+		wantCode   int
+		wantSlices int
+	}{
+		{tier: "all", wantCode: http.StatusOK, wantSlices: 3},
+		{tier: "network", wantCode: http.StatusOK, wantSlices: 2},
+		{tier: "cli", wantCode: http.StatusOK, wantSlices: 1},
+		{tier: "mcp", wantCode: http.StatusOK, wantSlices: 0},
+		{tier: "invalid", wantCode: http.StatusBadRequest},
+	} {
+		req := httptest.NewRequest(http.MethodGet, "http://"+srv.Addr()+"/api/graph?trust_tier="+tc.tier, nil)
+		req.Host = srv.Addr()
+		req.Header.Set("X-Shadesmar-Token", srv.Token())
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		if rec.Code != tc.wantCode {
+			t.Fatalf("GET /api/graph?trust_tier=%s status=%d, want %d", tc.tier, rec.Code, tc.wantCode)
+		}
+		if tc.wantCode == http.StatusOK {
+			var filtered graph.ArchGraph
+			if err := json.Unmarshal(rec.Body.Bytes(), &filtered); err != nil {
+				t.Fatal(err)
+			}
+			if len(filtered.Slices) != tc.wantSlices {
+				t.Fatalf("trust_tier=%s slices=%d, want %d", tc.tier, len(filtered.Slices), tc.wantSlices)
+			}
+		}
+	}
+
+	indexBytes, err := fs.ReadFile(staticFiles, "static/index.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	indexBody := string(indexBytes)
+	for _, tok := range []string{`data-tier="all"`, `data-tier="network"`, `data-tier="mcp"`, `data-tier="cli"`, `id="group-trust-btn"`} {
+		if !strings.Contains(indexBody, tok) {
+			t.Fatalf("index.html missing trust-tier UI token %q", tok)
+		}
+	}
+
+	jsBytes, err := fs.ReadFile(staticFiles, "static/app.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	jsBody := string(jsBytes)
+	for _, tok := range []string{"trustTierRank", "sliceTrustBoundary", "missing_context", "missing_timeout"} {
+		if !strings.Contains(jsBody, tok) {
+			t.Fatalf("app.js missing trust-tier/metadata UI token %q", tok)
+		}
+	}
+}

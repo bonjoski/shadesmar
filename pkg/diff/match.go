@@ -57,6 +57,7 @@ func cloneArchGraph(src *graph.ArchGraph) *graph.ArchGraph {
 	for i, sl := range src.Slices {
 		cloned := graph.FeatureSlice{
 			FeatureID:          sl.FeatureID,
+			TrustBoundary:      sl.TrustBoundary,
 			Entrypoint:         cloneNode(sl.Entrypoint),
 			Nodes:              make([]graph.Node, len(sl.Nodes)),
 			Edges:              make([]graph.Edge, len(sl.Edges)),
@@ -143,7 +144,7 @@ func isNodeModified(b, h graph.Node, changes *RepoChanges) bool {
 	if !maps.Equal(b.Metadata, h.Metadata) {
 		return true
 	}
-	if canonicalNodeName(b) != canonicalNodeName(h) || b.File != h.File {
+	if canonicalNodeName(b) != canonicalNodeName(h) || b.File != h.File || b.TrustBoundary != h.TrustBoundary {
 		return true
 	}
 	if changes != nil {
@@ -615,9 +616,15 @@ func buildHeadOverlaySlice(
 	for _, e := range sliceEdgeMap {
 		edges = append(edges, e)
 	}
+	ep := headNodeState[hsl.Entrypoint.ID]
+	tb := hsl.TrustBoundary
+	if tb == "" {
+		tb = graph.ClassifyTrustBoundary(ep)
+	}
 	return graph.FeatureSlice{
 		FeatureID:          hsl.FeatureID,
-		Entrypoint:         headNodeState[hsl.Entrypoint.ID],
+		TrustBoundary:      tb,
+		Entrypoint:         ep,
 		Nodes:              nodes,
 		Edges:              edges,
 		UnguardedSinkCount: hsl.UnguardedSinkCount,
@@ -739,10 +746,12 @@ func buildRemovedOverlaySlice(
 	for _, n := range sliceNodeMap {
 		slNodes = append(slNodes, n)
 	}
+	epCopy := cloneNode(epNode)
 	return graph.FeatureSlice{
-		FeatureID:  featID,
-		Entrypoint: cloneNode(epNode),
-		Nodes:      slNodes,
-		Edges:      slEdges,
+		FeatureID:     featID,
+		TrustBoundary: graph.ClassifyTrustBoundary(epCopy),
+		Entrypoint:    epCopy,
+		Nodes:         slNodes,
+		Edges:         slEdges,
 	}, true
 }

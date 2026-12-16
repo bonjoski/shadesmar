@@ -347,3 +347,65 @@ func TestLookupReverseBlastRadiusIgnoresDiffRemovedEdges(t *testing.T) {
 		t.Fatalf("expected 0 unguarded entrypoints after DiffRemoved path, got %v", br.UnguardedEntrypoints)
 	}
 }
+
+func TestFilterByTrustTierAndTrustBoundaryValidation(t *testing.T) {
+	g := &ArchGraph{
+		Nodes: []Node{
+			{ID: "surface:http:GET /api", Layer: LayerSurface, Kind: "http_route", Name: "GET /api"},
+			{ID: "surface:grpc:RegisterEchoServer", Layer: LayerSurface, Kind: "grpc_service", Name: "RegisterEchoServer"},
+			{ID: "surface:mcp:fetch", Layer: LayerSurface, Kind: "mcp_tool", Name: "fetch"},
+			{ID: "surface:cli:run", Layer: LayerSurface, Kind: "cli_cmd", Name: "run"},
+			{ID: "domain:sharedExec", Layer: LayerDomain, Kind: "func", Name: "sharedExec"},
+			{ID: "sink:exec:cmd", Layer: LayerSink, Kind: "sink", SinkClass: SinkExec, Name: "os/exec.Command"},
+			{ID: "sink:fs:cliFile", Layer: LayerSink, Kind: "sink", SinkClass: SinkFS, Name: "os.ReadFile"},
+		},
+		Edges: []Edge{
+			{From: "surface:http:GET /api", To: "domain:sharedExec", Kind: EdgeRoutesTo},
+			{From: "surface:grpc:RegisterEchoServer", To: "domain:sharedExec", Kind: EdgeRoutesTo},
+			{From: "surface:mcp:fetch", To: "domain:sharedExec", Kind: EdgeRoutesTo},
+			{From: "surface:cli:run", To: "sink:fs:cliFile", Kind: EdgeReadsWrites},
+			{From: "domain:sharedExec", To: "sink:exec:cmd", Kind: EdgeReadsWrites},
+		},
+	}
+	if err := g.BuildFeatureSlices(SliceOptions{}); err != nil {
+		t.Fatalf("BuildFeatureSlices: %v", err)
+	}
+
+	netGraph, err := g.FilterByTrustTier(TrustTierNetwork)
+	if err != nil {
+		t.Fatalf("FilterByTrustTier(network): %v", err)
+	}
+	if len(netGraph.Slices) != 2 {
+		t.Fatalf("expected 2 network slices (http + grpc), got %d", len(netGraph.Slices))
+	}
+	for _, sl := range netGraph.Slices {
+		if sl.TrustBoundary != TrustBoundaryNetworkHTTP && sl.TrustBoundary != TrustBoundaryNetworkGRPC {
+			t.Fatalf("unexpected non-network slice %q (%q)", sl.FeatureID, sl.TrustBoundary)
+		}
+	}
+	for _, n := range netGraph.Nodes {
+		if n.ID == "sink:fs:cliFile" || n.ID == "surface:cli:run" || n.ID == "surface:mcp:fetch" {
+			t.Fatalf("unexpected non-network node leaked into network graph: %s", n.ID)
+		}
+		if n.ID == "sink:exec:cmd" {
+			if slices.Contains(n.ReverseReachableFrom, "surface:mcp:fetch") {
+				t.Fatalf("ReverseReachableFrom leaked filtered-out mcp entrypoint: %v", n.ReverseReachableFrom)
+			}
+			if len(n.ReverseReachableFrom) != 2 {
+				t.Fatalf("expected 2 network callers on sink:exec:cmd, got %v", n.ReverseReachableFrom)
+			}
+		}
+	}
+
+	cliGraph, err := g.FilterByTrustTier(TrustTierCLI)
+	if err != nil {
+		t.Fatalf("FilterByTrustTier(cli): %v", err)
+	}
+	if len(cliGraph.Slices) != 1 || cliGraph.Slices[0].TrustBoundary != TrustBoundaryLocalCLI {
+		t.Fatalf("expected 1 local_cli slice, got %#v", cliGraph.Slices)
+	}
+
+	if _, err := ParseTrustTier("invalid"); err == nil {
+		t.Fatal("expected ParseTrustTier(invalid) error")
+	}
+}

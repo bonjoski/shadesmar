@@ -284,6 +284,23 @@ func classifySink(pkgPath, recvType, sel, firstLit string, hasFirstLit bool, cfg
 	return "", nil, false
 }
 
+// classifySinkMetadata annotates unbounded subprocess/socket sinks with missing-context/timeout flags.
+func classifySinkMetadata(pkgPath, recvType, sel string) map[string]string {
+	if recvType == "" && pkgPath == "os/exec" && sel == "Command" {
+		return map[string]string{"missing_context": "true"}
+	}
+	if recvType == "" && pkgPath == "net" && sel == "Dial" {
+		return map[string]string{
+			"missing_context": "true",
+			"missing_timeout": "true",
+		}
+	}
+	if strings.Contains(recvType, "net.Dialer") && sel == "Dial" {
+		return map[string]string{"missing_context": "true"}
+	}
+	return nil
+}
+
 func isSQLPackageOrReceiver(pkgPath, recvType string) bool {
 	targets := []string{
 		"database/sql",

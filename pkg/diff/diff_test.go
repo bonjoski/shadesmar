@@ -551,3 +551,48 @@ func TestCompareGraphsDetectsPerEdgeControlLossAcrossSiblingGuards(t *testing.T)
 			delta.Summary, delta.Findings)
 	}
 }
+
+func TestDeltaGraphFilterByTrustTier(t *testing.T) {
+	base := &graph.ArchGraph{
+		Nodes: []graph.Node{
+			{ID: "surface:http:GET /ok", Layer: graph.LayerSurface, Kind: "http_route", Name: "GET /ok"},
+		},
+		Edges: []graph.Edge{},
+	}
+	head := &graph.ArchGraph{
+		Nodes: []graph.Node{
+			{ID: "surface:http:GET /ok", Layer: graph.LayerSurface, Kind: "http_route", Name: "GET /ok"},
+			{ID: "surface:cli:sync", Layer: graph.LayerSurface, Kind: "cli_cmd", Name: "sync"},
+			{ID: "sink:exec:cli", Layer: graph.LayerSink, Kind: "sink", SinkClass: graph.SinkExec, Name: "os/exec.Command"},
+		},
+		Edges: []graph.Edge{
+			{From: "surface:cli:sync", To: "sink:exec:cli", Kind: graph.EdgeReadsWrites, UnguardedRisk: true},
+		},
+	}
+
+	delta, err := CompareGraphs(base, head, nil)
+	if err != nil {
+		t.Fatalf("CompareGraphs: %v", err)
+	}
+	if delta.Summary.NewUnguardedPaths != 1 {
+		t.Fatalf("expected 1 unguarded CLI path in unfiltered diff, got %#v", delta.Summary)
+	}
+
+	netDelta, err := delta.FilterByTrustTier(graph.TrustTierNetwork)
+	if err != nil {
+		t.Fatalf("FilterByTrustTier(network): %v", err)
+	}
+	if netDelta.Summary.NewUnguardedPaths != 0 || len(netDelta.Findings) != 0 {
+		t.Fatalf("expected 0 network findings when only CLI path added, got summary=%#v findings=%#v",
+			netDelta.Summary, netDelta.Findings)
+	}
+
+	cliDelta, err := delta.FilterByTrustTier(graph.TrustTierCLI)
+	if err != nil {
+		t.Fatalf("FilterByTrustTier(cli): %v", err)
+	}
+	if cliDelta.Summary.NewUnguardedPaths != 1 || len(cliDelta.Findings) < 1 {
+		t.Fatalf("expected CLI findings preserved under TrustTierCLI, got summary=%#v findings=%#v",
+			cliDelta.Summary, cliDelta.Findings)
+	}
+}
