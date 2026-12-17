@@ -84,10 +84,14 @@
           <span class="kpi-label">Edges</span>
           <strong id="kpi-edges" class="kpi-value">0</strong>
         </div>
-        <div class="kpi-card kpi-danger">
+        <button type="button" id="kpi-unguarded-btn" class="kpi-card kpi-danger kpi-action">
           <span class="kpi-label">Unguarded Sinks</span>
           <strong id="kpi-unguarded" class="kpi-value">0</strong>
-        </div>
+        </button>
+        <button type="button" id="kpi-findings-btn" class="kpi-card kpi-warn kpi-action">
+          <span class="kpi-label">Security Findings</span>
+          <strong id="kpi-findings" class="kpi-value">0</strong>
+        </button>
         <div id="kpi-diff-card" class="kpi-card" hidden>
           <span class="kpi-label">PR Delta</span>
           <strong id="kpi-diff" class="kpi-value">No diff</strong>
@@ -119,6 +123,14 @@
         </div>
         <div id="active-slice-badges" class="badge-row"></div>
       </section>
+
+      <div class="edge-legend" aria-label="Edge connectivity legend">
+        <span class="legend-item"><span class="legend-swatch swatch-guarded" aria-hidden="true"></span>Guarded Edge</span>
+        <span class="legend-item"><span class="legend-swatch swatch-unguarded" aria-hidden="true"></span>Unguarded Path</span>
+        <span class="legend-item"><span class="legend-swatch swatch-intra" aria-hidden="true"></span>Intra-Layer Call</span>
+        <span class="legend-item"><span class="legend-swatch swatch-default" aria-hidden="true"></span>Call / Route</span>
+        <span class="legend-hint">Hover or click any node to trace its full path</span>
+      </div>
 
       <div id="swimlane-stage" class="swimlane-stage">
         <svg id="edge-layer" class="edge-layer" aria-label="Causal and trust-boundary edges"></svg>

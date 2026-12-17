@@ -737,3 +737,61 @@ func TestServerTrustTierQueryAndUIControls(t *testing.T) {
 		}
 	}
 }
+
+func TestServerUIUnit01ConnectivityAndSecurityRollups(t *testing.T) {
+	indexBytes, err := fs.ReadFile(staticFiles, "static/index.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	indexBody := string(indexBytes)
+	for _, tok := range []string{`id="kpi-unguarded-btn"`, `id="kpi-findings-btn"`, `id="kpi-findings"`, `class="edge-legend"`} {
+		if !strings.Contains(indexBody, tok) {
+			t.Fatalf("index.html missing UNIT-01 token %q", tok)
+		}
+	}
+
+	cssBytes, err := fs.ReadFile(staticFiles, "static/styles.css")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cssBody := string(cssBytes)
+	for _, tok := range []string{".edge-legend", ".edge-path.edge-intra", ".node-card.is-path-active", ".node-card.is-warn-node", ".kpi-action", ".remediation-card", ".remediation-code"} {
+		if !strings.Contains(cssBody, tok) {
+			t.Fatalf("styles.css missing UNIT-01 selector %q", tok)
+		}
+	}
+
+	edgeLayerIdx := strings.Index(cssBody, ".edge-layer")
+	swimlaneGridIdx := strings.Index(cssBody, ".swimlane-grid")
+	if edgeLayerIdx < 0 || swimlaneGridIdx < 0 {
+		t.Fatalf("missing .edge-layer or .swimlane-grid in styles.css")
+	}
+	edgeLayerBlock := cssBody[edgeLayerIdx : edgeLayerIdx+220]
+	swimlaneGridBlock := cssBody[swimlaneGridIdx : swimlaneGridIdx+220]
+	if !strings.Contains(edgeLayerBlock, "z-index: 2") || !strings.Contains(swimlaneGridBlock, "z-index: 1") {
+		t.Fatalf("expected .edge-layer (z-index: 2) above .swimlane-grid (z-index: 1), got edge=%q grid=%q", edgeLayerBlock, swimlaneGridBlock)
+	}
+
+	jsBytes, err := fs.ReadFile(staticFiles, "static/app.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	jsBody := string(jsBytes)
+	for _, tok := range []string{
+		"kpi-findings",
+		"arrow-unguarded",
+		"computeConnectedPath",
+		"collectNodeSecurityFlags",
+		"summarizeSliceRisks",
+		"buildSinkRiskMap",
+		"applyPathHighlight",
+		"buildRemediationGuidance",
+		"renderRemediationSection",
+		"edge-intra",
+		"is-path-active",
+	} {
+		if !strings.Contains(jsBody, tok) {
+			t.Fatalf("app.js missing UNIT-01 token %q", tok)
+		}
+	}
+}
