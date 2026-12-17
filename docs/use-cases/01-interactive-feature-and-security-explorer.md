@@ -27,13 +27,15 @@ flowchart LR
     Extract --> Slice["pkg/graph<br/>(TrustBoundary FeatureSlices + Reverse Blast Index)"]
     Slice --> Server["Hardened 127.0.0.1:0 HTTP Server<br/>(CSPRNG #token, Host Guard, Strict CSP)"]
 
-    subgraph UI ["Embedded 3-Mode Web UI (Zero innerHTML)"]
+    subgraph UI ["Embedded 3-Mode Web UI (Zero innerHTML, Strict CSP)"]
         Modes["Top Bar: Architecture | Security & Trust Boundaries | PR Diff"]
-        Swimlane["4 Columns: Surface -> Middleware -> Domain -> Sinks"]
-        Inspector["Node/Edge Inspector + Optional --explain (Loopback/MCP)"]
+        Posture["Security Posture Dashboard: Surface x Sink Matrix + Findings Table"]
+        Views["Slice Canvas Switcher: 4-Layer Swimlane | BFS-Depth Call-Flow DAG"]
+        Inspector["Node/Edge Inspector + Remediation Playbooks + Optional --explain"]
     end
 
-    Server --> Modes --> Swimlane --> Inspector
+    Server --> Modes --> Posture --> Views --> Inspector
+    Modes --> Views
 ```
 
 ---
@@ -80,15 +82,20 @@ shadesmar explorer listening on http://127.0.0.1:54321/#token=9f2c...
 
 The browser extracts `#token=...` into `sessionStorage`, strips the fragment from the URL bar, and sends it in the `X-Shadesmar-Token` header on `/api/*` requests.
 
-### Step 4: Navigate the 3 Modes & Reverse Blast Radius
+### Step 4: Navigate the 3 Modes, Security Posture Dashboard & Call-Flow DAG
 
-1. **Architecture Mode:** Click any slice in **Feature Slices** to inspect its pruned 10–30 node path across `1. Surface`, `2. Middleware / Controls`, `3. Domain / Service`, and `4. Data & Security Sinks`.
-2. **Security & Trust Boundaries Mode + Trust-Tier Triage (`network_http` / `mcp_tool` vs `local_cli`):**
-   - Use the **Trust Tier** toolbar (`All Tiers`, `Network`, `MCP`, `CLI`) and **Group by Trust Tier** toggle (`ON` by default) to separate high-exposure `network_http` / `network_grpc` / `mcp_tool` slices from expected `local_cli` config or filesystem operations.
-   - Slices with `unguarded_sink_count > 0` sort to the top within each exposure tier. Red dashed edges highlight `Untrusted → Sink` paths missing intrinsic controls; green edges highlight guarded paths (`auth_jwt`, `auth_rbac`, `open_root`, or `tls_strict`).
-   - Watch for node diagnostic pills on high-risk sinks: `missing_context` (`exec.Command` / `net.Dialer.Dial`), `missing_timeout` (`net.Dial`), and `insecure_skip_verify` (`tls.Config` with `InsecureSkipVerify: true`, which strips `tls_strict` and stays unguarded even behind auth middleware).
+1. **Architecture Mode & Canvas Switcher (`Swimlane | Call Flow`):**
+   - Click any slice in **Feature Slices** to inspect its pruned 10–30 node path.
+   - **Swimlane View:** Renders `1. Surface`, `2. Middleware / Controls`, `3. Domain / Service`, and `4. Data & Security Sinks` with foreground SVG edges, directional arrowheads, and staggered right-gutter rails for intra-lane calls (`Domain A → Domain B`). Hovering or focusing any card dims unrelated nodes/edges and traces the full causal path (`computeConnectedPath`) without layout reflow.
+   - **Call-Flow DAG View:** Toggle the `Call Flow` tab in the slice toolbar to view the same slice laid out left-to-right by `visited`-bounded BFS depth (`Depth 0`, `Depth 1`, `Depth 2`, ...) inside an interactive SVG canvas with edge-kind labels (`routes_to`, `guards`, `calls`, `reads_writes`), top/bottom skip-edge and cycle back-edge corridors (zero card-over-line occlusion), drag-to-pan, Pinch/`Ctrl`+scroll zoom, and `+` / `-` / `Fit` / `Reset` controls.
+2. **Security & Trust Boundaries Mode (Repo-Wide Posture Dashboard + Slice Explorer):**
+   - Opens on the **Posture Dashboard** (`Posture Dashboard | Slice Explorer` subview bar) featuring:
+     - **Surface × Sink Risk Matrix:** Entrypoints grouped by trust tier (`network_http`, `network_grpc`, `mcp_tool`, `local_cli`) against **Sink Classes** or **Individual Sinks**, color-coded Red (`UNG`), Amber (`RISK`), Green (`OK`), or Blank (`·` unreachable). Click any cell to jump into the causal slice and open the Inspector.
+     - **All-Issues Security Findings Table:** Aggregates every unguarded path (`HIGH`), `insecure_skip_verify` / `weak_tls` (`HIGH`), `missing_timeout` / `missing_context` (`MEDIUM`), and orphan sink (`INFO`) across the repository with Severity, Trust Tier, Sink Class, and text filters plus sortable columns.
+   - Use the **Trust Tier** toolbar (`All Tiers`, `Network`, `MCP`, `CLI`), **Group by Trust Tier** toggle (`ON` by default), or click the top **Unguarded Sinks** / **Security Findings** KPI cards to jump straight to high-risk slices.
+   - Inside **Slice Explorer**, red dashed edges highlight `Untrusted → Sink` paths missing intrinsic controls; green edges highlight guarded paths (`auth_jwt`, `auth_rbac`, `open_root`, or `tls_strict`).
 3. **Reverse Blast-Radius Click:** Click any sink in the **Sinks & Blast Radius** sidebar (or click any node in Security mode) to highlight **every upstream entrypoint** that can reach that sink and flag which callers arrive unguarded.
-4. **Node & Edge Inspector:** Click any card or SVG edge to view `file:line`, active controls, connected edges, and (when `--explain` is passed) synthesize a summary via loopback Ollama or copy a `<untrusted_artifact>`-fenced zero-key MCP prompt.
+4. **Node & Edge Inspector + Remediation Playbooks:** Click any card, SVG node, edge path, or edge-kind label pill to inspect `file:line`, active controls, metadata flags, connected edges, built-in deterministic **Remediation & Context** guidance (covering all 6 sink classes, metadata flags, orphan sinks, and `.shadesmar.yaml` control mapping hints), and (when `--explain` is passed) loopback Ollama or `<untrusted_artifact>`-fenced zero-key MCP synthesis.
 
 ### Step 5: Optional Repo-Local Controls & Custom Sinks (`.shadesmar.yaml`)
 
@@ -124,7 +131,7 @@ repo=myservice mode=security slices=12 nodes=48 edges=61 explain=false
 ## 7. Security Invariants
 
 - **Loopback & DNS-Rebinding Lock:** Listener binds strictly to `127.0.0.1:0` (never `0.0.0.0`); HTTP middleware validates `Host` (`127.0.0.1:<port>` or `localhost:<port>`) and rejects mismatched `Origin` and `Sec-Fetch-Site: cross-site`.
-- **XSS-Safe Rendering:** Strict CSP (`script-src 'self'; object-src 'none'; frame-ancestors 'none'`), `X-Content-Type-Options: nosniff`, Go HTML-escaped JSON responses, and zero `innerHTML` usage (`textContent` / SVG DOM construction only).
+- **XSS-Safe Rendering:** Strict CSP (`script-src 'self'; style-src 'self'; object-src 'none'; frame-ancestors 'none'`), `X-Content-Type-Options: nosniff`, Go HTML-escaped JSON responses, and zero `innerHTML` or inline style usage (`createElement` / `createElementNS` + `textContent` only).
 - **No Untrusted Code Execution:** Extraction sets `GOPACKAGESDRIVER=off`, `CGO_ENABLED=0`, `GOWORK=off`, never executes `go generate` or `go test`, and confines file reads via `os.OpenRoot` (refusing symlinks and files `> 2 MiB`).
 - **Loopback-Pinned `--explain`:** Optional `--explain` refuses non-loopback `OLLAMA_HOST` targets (`exit 10`), disables HTTP redirects/proxies, and fences all untrusted code/identifiers inside `<untrusted_artifact>...</untrusted_artifact>`.
 

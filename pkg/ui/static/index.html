@@ -7,7 +7,7 @@
   <link rel="stylesheet" href="/styles.css">
 </head>
 <body>
-  <a href="#main-canvas" class="skip-link visually-hidden">Skip to swimlane</a>
+  <a href="#main-canvas" class="skip-link visually-hidden">Skip to explorer canvas</a>
 
   <header class="topbar">
     <div class="brand-group">
@@ -119,7 +119,7 @@
       <div id="security-subview-bar" class="security-subview-bar" hidden>
         <div class="security-subview-group" role="group" aria-label="Security workspace view">
           <button type="button" id="sec-view-dashboard-btn" class="tier-btn" data-sec-view="dashboard" aria-pressed="true">Posture Dashboard</button>
-          <button type="button" id="sec-view-swimlane-btn" class="tier-btn" data-sec-view="swimlane" aria-pressed="false">Slice Swimlane</button>
+          <button type="button" id="sec-view-swimlane-btn" class="tier-btn" data-sec-view="swimlane" aria-pressed="false">Slice Explorer</button>
         </div>
         <div id="sec-posture-pills" class="badge-row"></div>
       </div>
@@ -250,18 +250,24 @@
           <h2 id="active-slice-title">Select a Feature Slice</h2>
           <p id="active-slice-subtitle" class="slice-subtitle"></p>
         </div>
-        <div id="active-slice-badges" class="badge-row"></div>
+        <div class="slice-toolbar-actions">
+          <div id="active-slice-badges" class="badge-row"></div>
+          <div id="canvas-view-tablist" class="canvas-view-tablist" role="tablist" aria-label="Slice canvas view">
+            <button type="button" role="tab" id="view-tab-swimlane" class="canvas-view-tab" data-canvas-view="swimlane" aria-selected="true" tabindex="0">Swimlane</button>
+            <button type="button" role="tab" id="view-tab-callflow" class="canvas-view-tab" data-canvas-view="callflow" aria-selected="false" tabindex="-1">Call Flow</button>
+          </div>
+        </div>
       </section>
 
       <div id="edge-legend" class="edge-legend" aria-label="Edge connectivity legend">
         <span class="legend-item"><span class="legend-swatch swatch-guarded" aria-hidden="true"></span>Guarded Edge</span>
         <span class="legend-item"><span class="legend-swatch swatch-unguarded" aria-hidden="true"></span>Unguarded Path</span>
-        <span class="legend-item"><span class="legend-swatch swatch-intra" aria-hidden="true"></span>Intra-Layer Call</span>
+        <span class="legend-item"><span class="legend-swatch swatch-intra" aria-hidden="true"></span>Intra-Layer / Cycle</span>
         <span class="legend-item"><span class="legend-swatch swatch-default" aria-hidden="true"></span>Call / Route</span>
-        <span class="legend-hint">Hover or click any node to trace its full path</span>
+        <span class="legend-hint">Hover or click any node or edge to trace its full path</span>
       </div>
 
-      <div id="swimlane-stage" class="swimlane-stage">
+      <div id="swimlane-stage" class="swimlane-stage" role="tabpanel" aria-labelledby="view-tab-swimlane">
         <svg id="edge-layer" class="edge-layer" aria-label="Causal and trust-boundary edges"></svg>
         <div class="swimlane-grid">
           <section class="lane" data-layer="surface" aria-labelledby="lane-title-surface">
@@ -296,6 +302,27 @@
             <div id="lane-sink" class="lane-cards"></div>
           </section>
         </div>
+      </div>
+
+      <div id="callflow-stage" class="callflow-stage" role="tabpanel" aria-labelledby="view-tab-callflow" hidden>
+        <div class="callflow-toolbar">
+          <div class="callflow-summary">
+            <span id="callflow-depth-badge" class="pill pill-muted">0 depths</span>
+            <span id="callflow-cycle-badge" class="pill pill-warn" hidden></span>
+            <span class="callflow-hint">Drag canvas to pan &bull; Pinch / Ctrl+scroll or +/- to zoom</span>
+          </div>
+          <div class="callflow-zoom-group" role="group" aria-label="Call-flow zoom and pan controls">
+            <button type="button" id="callflow-zoom-out" class="btn-secondary callflow-ctrl-btn" aria-label="Zoom out call flow">-</button>
+            <span id="callflow-zoom-readout" class="callflow-zoom-readout">100%</span>
+            <button type="button" id="callflow-zoom-in" class="btn-secondary callflow-ctrl-btn" aria-label="Zoom in call flow">+</button>
+            <button type="button" id="callflow-zoom-fit" class="btn-secondary callflow-ctrl-btn">Fit</button>
+            <button type="button" id="callflow-zoom-reset" class="btn-secondary callflow-ctrl-btn">Reset</button>
+          </div>
+        </div>
+        <div id="callflow-viewport-wrap" class="callflow-viewport-wrap" tabindex="0" role="region" aria-label="Topological call-flow DAG canvas">
+          <svg id="callflow-svg" class="callflow-svg" aria-label="Layered topological call-flow DAG"></svg>
+        </div>
+        <p id="callflow-empty" class="panel-empty" hidden>No nodes in this feature slice.</p>
       </div>
 
       <section id="diff-panel" class="diff-panel" hidden aria-labelledby="diff-panel-title">

@@ -3,6 +3,14 @@
 
   const STORAGE_KEY = 'shadesmar_session_token';
   const SVG_NS = 'http://www.w3.org/2000/svg';
+  const MAX_SLICE_NODES = 2000;
+  const MAX_SLICE_EDGES = 5000;
+  const CALLFLOW_NODE_W = 248;
+  const CALLFLOW_NODE_H = 92;
+  const CALLFLOW_ROW_GAP = 28;
+  const CALLFLOW_BASE_COL_GAP = 160;
+  const CALLFLOW_MIN_SCALE = 0.2;
+  const CALLFLOW_MAX_SCALE = 2.5;
 
   const state = {
     token: '',
@@ -11,6 +19,7 @@
     delta: null,
     mode: 'architecture',
     securityView: 'dashboard',
+    canvasView: 'swimlane',
     matrixMode: 'classes',
     trustTier: 'all',
     groupByTrustTier: true,
@@ -37,6 +46,19 @@
     nodeCardMap: new Map(),
     edgeList: [],
     edgePaths: [],
+    dagNodeMap: new Map(),
+    dagEdgePaths: [],
+    dagEdgeLabels: [],
+    callflowLayout: null,
+    callflowViewportEl: null,
+    callflowTransform: {
+      x: 24,
+      y: 24,
+      scale: 1,
+      fittedSliceId: '',
+      hadLayoutBox: false,
+    },
+    callflowSuppressClick: false,
   };
 
   const dom = {
@@ -97,12 +119,24 @@
     secFindingsLimitNote: document.getElementById('sec-findings-limit-note'),
     secFindingsShowAll: document.getElementById('sec-findings-show-all'),
     sliceToolbar: document.getElementById('slice-toolbar'),
+    canvasViewTabs: Array.from(document.querySelectorAll('.canvas-view-tab')),
     edgeLegend: document.getElementById('edge-legend'),
     activeSliceTitle: document.getElementById('active-slice-title'),
     activeSliceSubtitle: document.getElementById('active-slice-subtitle'),
     activeSliceBadges: document.getElementById('active-slice-badges'),
     swimlaneStage: document.getElementById('swimlane-stage'),
     edgeLayer: document.getElementById('edge-layer'),
+    callflowStage: document.getElementById('callflow-stage'),
+    callflowDepthBadge: document.getElementById('callflow-depth-badge'),
+    callflowCycleBadge: document.getElementById('callflow-cycle-badge'),
+    callflowZoomOutBtn: document.getElementById('callflow-zoom-out'),
+    callflowZoomInBtn: document.getElementById('callflow-zoom-in'),
+    callflowZoomFitBtn: document.getElementById('callflow-zoom-fit'),
+    callflowZoomResetBtn: document.getElementById('callflow-zoom-reset'),
+    callflowZoomReadout: document.getElementById('callflow-zoom-readout'),
+    callflowViewportWrap: document.getElementById('callflow-viewport-wrap'),
+    callflowSvg: document.getElementById('callflow-svg'),
+    callflowEmpty: document.getElementById('callflow-empty'),
     lanes: {
       surface: document.getElementById('lane-surface'),
       middleware: document.getElementById('lane-middleware'),
@@ -542,6 +576,42 @@
     document.title = (labels[state.mode] || 'Explorer') + ' | Shadesmar';
   }
 
+  function isSliceCanvasVisible() {
+    return !(state.mode === 'security' && state.securityView === 'dashboard');
+  }
+
+  function syncCanvasViewTabs(moveFocus) {
+    for (const tab of dom.canvasViewTabs) {
+      const selected = tab.dataset.canvasView === state.canvasView;
+      tab.setAttribute('aria-selected', selected ? 'true' : 'false');
+      tab.setAttribute('tabindex', selected ? '0' : '-1');
+      if (selected && moveFocus) {
+        tab.focus();
+      }
+    }
+  }
+
+  function syncCanvasViewVisibility() {
+    const showSlice = isSliceCanvasVisible();
+    if (dom.sliceToolbar) dom.sliceToolbar.hidden = !showSlice;
+    if (dom.edgeLegend) dom.edgeLegend.hidden = !showSlice;
+    if (dom.swimlaneStage) dom.swimlaneStage.hidden = !showSlice || state.canvasView !== 'swimlane';
+    if (dom.callflowStage) dom.callflowStage.hidden = !showSlice || state.canvasView !== 'callflow';
+  }
+
+  function setCanvasView(nextView, moveFocus) {
+    if (!['swimlane', 'callflow'].includes(nextView)) return;
+    if (state.canvasView === nextView) {
+      syncCanvasViewTabs(Boolean(moveFocus));
+      return;
+    }
+    state.canvasView = nextView;
+    state.hoveredNodeId = '';
+    syncCanvasViewTabs(Boolean(moveFocus));
+    renderSliceCanvas();
+    announce('Switched slice view to ' + (nextView === 'callflow' ? 'Call Flow DAG' : 'Swimlane') + '.');
+  }
+
   function setMode(nextMode, moveFocus) {
     if (!['architecture', 'security', 'diff'].includes(nextMode)) return;
     state.blastReqSeq++;
@@ -560,7 +630,7 @@
     renderSidebar();
     renderModeBanner();
     renderSecurityDashboard();
-    renderSwimlane();
+    renderSliceCanvas();
     renderDiffPanel();
     renderInspector();
   }
@@ -868,8 +938,8 @@
         dom.modeBannerTitle.textContent = 'Repo-Wide Security Posture Dashboard';
         dom.modeBannerDetail.textContent = 'Review the Surface x Sink Risk Matrix and All-Issues Findings below. Click any cell or row to jump to its causal slice and Remediation playbooks.';
       } else {
-        dom.modeBannerTitle.textContent = 'Security & Trust-Boundary Swimlane';
-        dom.modeBannerDetail.textContent = 'Red dashed edges show unguarded untrusted-to-sink paths. Click any node to trace its Reverse Blast Radius, or switch back to Posture Dashboard.';
+        dom.modeBannerTitle.textContent = 'Security & Trust-Boundary Explorer';
+        dom.modeBannerDetail.textContent = 'Red dashed edges show unguarded untrusted-to-sink paths. Switch between Swimlane and Call Flow DAG, click any node to trace its Reverse Blast Radius, or return to Posture Dashboard.';
       }
       return;
     }
@@ -890,20 +960,74 @@
     return slices.find((sl) => sl.feature_id === state.activeSliceId) || null;
   }
 
-  function renderSwimlane() {
-    const sl = currentSlice();
-    state.nodeCardMap.clear();
-    state.edgeList = [];
+  function isNodeFilterDimmed(n) {
+    return Boolean(
+      state.filter &&
+      !matchesFilter(n.name) &&
+      !matchesFilter(n.file) &&
+      !matchesFilter(n.sink_class) &&
+      !(n.controls || []).some(matchesFilter)
+    );
+  }
 
+  function collectSliceDisplayGraph(sl) {
+    if (!sl) {
+      return { nodes: [], edges: [], nodeById: new Map(), truncated: false };
+    }
+    const nodes = [];
+    const nodeById = new Map();
+    let truncated = false;
+
+    const addNode = (n) => {
+      if (!n || !n.id || nodeById.has(n.id)) return;
+      if (nodes.length >= MAX_SLICE_NODES) {
+        truncated = true;
+        return;
+      }
+      nodeById.set(n.id, n);
+      nodes.push(n);
+    };
+
+    if (sl.entrypoint) addNode(sl.entrypoint);
+    for (const n of sl.nodes || []) {
+      addNode(n);
+    }
+
+    // In PR Diff mode, include removed nodes connected from existing slice nodes via removed edges.
+    if (state.mode === 'diff' && state.delta && Array.isArray(state.delta.removed_nodes)) {
+      const existingIds = new Set(nodeById.keys());
+      const removedEdges = state.delta.removed_edges || [];
+      for (const rn of state.delta.removed_nodes) {
+        if (rn && rn.id && !existingIds.has(rn.id)) {
+          if (removedEdges.some((re) => existingIds.has(re.from) && re.to === rn.id)) {
+            addNode(rn);
+          }
+        }
+      }
+    }
+
+    const edges = [];
+    const seenEdgeKeys = new Set();
+    for (const e of sl.edges || []) {
+      if (!e || !nodeById.has(e.from) || !nodeById.has(e.to)) continue;
+      const k = edgeKey(e);
+      if (seenEdgeKeys.has(k)) continue;
+      if (edges.length >= MAX_SLICE_EDGES) {
+        truncated = true;
+        break;
+      }
+      seenEdgeKeys.add(k);
+      edges.push(e);
+    }
+
+    return { nodes, edges, nodeById, truncated };
+  }
+
+  function renderSliceHeader(sl) {
     if (!sl) {
       dom.activeSliceTitle.textContent = 'No Feature Slices Found';
       dom.activeSliceSubtitle.textContent = 'No HTTP, gRPC, CLI, or MCP entrypoints were extracted from this repository.';
       dom.activeSliceBadges.replaceChildren();
-      for (const layer of ['surface', 'middleware', 'domain', 'sink']) {
-        dom.lanes[layer].replaceChildren(el('p', 'lane-empty', 'No nodes in this layer.'));
-        dom.laneCounts[layer].textContent = '0';
-      }
-      dom.edgeLayer.replaceChildren();
       return;
     }
 
@@ -934,28 +1058,54 @@
       badges.push(pill('All sinks guarded', 'pill-safe'));
     }
     dom.activeSliceBadges.replaceChildren(...badges);
+  }
 
+  function renderSliceCanvas() {
+    syncCanvasViewTabs(false);
+    syncCanvasViewVisibility();
+    const sl = currentSlice();
+    renderSliceHeader(sl);
+
+    if (!isSliceCanvasVisible()) {
+      return;
+    }
+    if (state.canvasView === 'callflow') {
+      state.nodeCardMap.clear();
+      state.edgePaths = [];
+      state.edgeList = [];
+      renderCallFlowDAG(sl);
+      return;
+    }
+    state.dagNodeMap.clear();
+    state.dagEdgePaths = [];
+    state.dagEdgeLabels = [];
+    renderSwimlane(sl);
+  }
+
+  function renderSwimlane(slArg) {
+    const sl = slArg !== undefined ? slArg : currentSlice();
+    state.nodeCardMap.clear();
+    state.edgeList = [];
+
+    if (!sl) {
+      for (const layer of ['surface', 'middleware', 'domain', 'sink']) {
+        dom.lanes[layer].replaceChildren(el('p', 'lane-empty', 'No nodes in this layer.'));
+        dom.laneCounts[layer].textContent = '0';
+      }
+      dom.edgeLayer.replaceChildren();
+      return;
+    }
+
+    const displayGraph = collectSliceDisplayGraph(sl);
     const grouped = { surface: [], middleware: [], domain: [], sink: [] };
-    for (const n of sl.nodes || []) {
+    for (const n of displayGraph.nodes) {
       if (grouped[n.layer]) {
         grouped[n.layer].push(n);
       }
     }
 
-    // In PR Diff mode, also include removed nodes belonging to this slice's changed context if any.
-    if (state.mode === 'diff' && state.delta && Array.isArray(state.delta.removed_nodes)) {
-      const existingIds = new Set((sl.nodes || []).map((n) => n.id));
-      for (const rn of state.delta.removed_nodes) {
-        if (!existingIds.has(rn.id) && grouped[rn.layer]) {
-          if ((state.delta.removed_edges || []).some((re) => existingIds.has(re.from) && re.to === rn.id)) {
-            grouped[rn.layer].push(rn);
-          }
-        }
-      }
-    }
-
     const unguardedTargets = new Set();
-    for (const e of sl.edges || []) {
+    for (const e of displayGraph.edges) {
       if (e.unguarded_risk) {
         unguardedTargets.add(e.to);
       }
@@ -996,13 +1146,7 @@
         } else if (secFlags.warn.length > 0) {
           card.classList.add('is-warn-node');
         }
-        const filterDimmed = Boolean(
-          state.filter &&
-          !matchesFilter(n.name) &&
-          !matchesFilter(n.file) &&
-          !matchesFilter(n.sink_class) &&
-          !(n.controls || []).some(matchesFilter)
-        );
+        const filterDimmed = isNodeFilterDimmed(n);
         card.dataset.filterDimmed = filterDimmed ? 'true' : 'false';
         if (filterDimmed) {
           card.classList.add('is-dimmed');
@@ -1091,7 +1235,7 @@
       dom.lanes[layer].replaceChildren(...cards);
     }
 
-    state.edgeList = (sl.edges || []).slice();
+    state.edgeList = displayGraph.edges.slice();
     window.requestAnimationFrame(drawEdgeOverlay);
   }
 
@@ -1115,8 +1259,9 @@
 
     const fwdVisited = new Set([startNodeId]);
     const fwdQueue = [startNodeId];
-    while (fwdQueue.length > 0) {
-      const cur = fwdQueue.shift();
+    let fwdHead = 0;
+    while (fwdHead < fwdQueue.length) {
+      const cur = fwdQueue[fwdHead++];
       for (const e of fwd.get(cur) || []) {
         edgeKeys.add(edgeKey(e));
         nodeIds.add(e.to);
@@ -1129,8 +1274,9 @@
 
     const revVisited = new Set([startNodeId]);
     const revQueue = [startNodeId];
-    while (revQueue.length > 0) {
-      const cur = revQueue.shift();
+    let revHead = 0;
+    while (revHead < revQueue.length) {
+      const cur = revQueue[revHead++];
       for (const e of rev.get(cur) || []) {
         edgeKeys.add(edgeKey(e));
         nodeIds.add(e.from);
@@ -1147,34 +1293,73 @@
   function applyPathHighlight() {
     const sl = currentSlice();
     const focusNodeId = state.hoveredNodeId || state.selectedNodeId;
+    const hasNodes = state.nodeCardMap.has(focusNodeId) || state.dagNodeMap.has(focusNodeId);
 
-    if (state.selectedEdgeKey && !state.hoveredNodeId) {
-      const edgeObj = (sl && sl.edges || []).find((e) => edgeKey(e) === state.selectedEdgeKey) || null;
+    const applyForEdgeSelection = (edgeObj) => {
       const endpointSet = new Set(edgeObj ? [edgeObj.from, edgeObj.to] : []);
       for (const [nodeId, card] of state.nodeCardMap.entries()) {
         const active = endpointSet.has(nodeId);
         card.classList.toggle('is-path-active', active);
         card.classList.toggle('is-dimmed', card.dataset.filterDimmed === 'true' || (Boolean(edgeObj) && !active));
       }
+      for (const [nodeId, dagNode] of state.dagNodeMap.entries()) {
+        const active = endpointSet.has(nodeId);
+        dagNode.classList.toggle('is-path-active', active);
+        dagNode.classList.toggle('is-dimmed', dagNode.dataset.filterDimmed === 'true' || (Boolean(edgeObj) && !active));
+      }
       for (const path of state.edgePaths) {
         const match = path.dataset.edgeKey === state.selectedEdgeKey;
         path.classList.toggle('is-highlighted', match);
         path.classList.toggle('is-dimmed', !match);
       }
+      for (const path of state.dagEdgePaths) {
+        const match = path.dataset.edgeKey === state.selectedEdgeKey;
+        path.classList.toggle('is-highlighted', match);
+        path.classList.toggle('is-selected', match);
+        path.classList.toggle('is-dimmed', !match);
+      }
+      for (const lbl of state.dagEdgeLabels) {
+        const match = lbl.dataset.edgeKey === state.selectedEdgeKey;
+        lbl.classList.toggle('is-highlighted', match);
+        lbl.classList.toggle('is-selected', match);
+        lbl.classList.toggle('is-dimmed', !match);
+      }
+    };
+
+    if (state.selectedEdgeKey && !state.hoveredNodeId) {
+      const edgeObj = (sl && sl.edges || []).find((e) => edgeKey(e) === state.selectedEdgeKey) || null;
+      applyForEdgeSelection(edgeObj);
       return;
     }
 
-    if (focusNodeId && sl && state.nodeCardMap.has(focusNodeId)) {
+    if (focusNodeId && sl && hasNodes) {
       const traced = computeConnectedPath(sl, focusNodeId);
       for (const [nodeId, card] of state.nodeCardMap.entries()) {
         const inPath = traced.nodeIds.has(nodeId);
         card.classList.toggle('is-path-active', inPath && nodeId !== state.selectedNodeId);
         card.classList.toggle('is-dimmed', card.dataset.filterDimmed === 'true' || !inPath);
       }
+      for (const [nodeId, dagNode] of state.dagNodeMap.entries()) {
+        const inPath = traced.nodeIds.has(nodeId);
+        dagNode.classList.toggle('is-path-active', inPath && nodeId !== state.selectedNodeId);
+        dagNode.classList.toggle('is-dimmed', dagNode.dataset.filterDimmed === 'true' || !inPath);
+      }
       for (const path of state.edgePaths) {
         const inPath = traced.edgeKeys.has(path.dataset.edgeKey);
         path.classList.toggle('is-highlighted', inPath);
         path.classList.toggle('is-dimmed', !inPath);
+      }
+      for (const path of state.dagEdgePaths) {
+        const inPath = traced.edgeKeys.has(path.dataset.edgeKey);
+        path.classList.toggle('is-highlighted', inPath);
+        path.classList.remove('is-selected');
+        path.classList.toggle('is-dimmed', !inPath);
+      }
+      for (const lbl of state.dagEdgeLabels) {
+        const inPath = traced.edgeKeys.has(lbl.dataset.edgeKey);
+        lbl.classList.toggle('is-highlighted', inPath);
+        lbl.classList.remove('is-selected');
+        lbl.classList.toggle('is-dimmed', !inPath);
       }
       return;
     }
@@ -1183,8 +1368,18 @@
       card.classList.remove('is-path-active');
       card.classList.toggle('is-dimmed', card.dataset.filterDimmed === 'true');
     }
+    for (const dagNode of state.dagNodeMap.values()) {
+      dagNode.classList.remove('is-path-active');
+      dagNode.classList.toggle('is-dimmed', dagNode.dataset.filterDimmed === 'true');
+    }
     for (const path of state.edgePaths) {
       path.classList.remove('is-highlighted', 'is-dimmed');
+    }
+    for (const path of state.dagEdgePaths) {
+      path.classList.remove('is-highlighted', 'is-selected', 'is-dimmed');
+    }
+    for (const lbl of state.dagEdgeLabels) {
+      lbl.classList.remove('is-highlighted', 'is-selected', 'is-dimmed');
     }
   }
 
@@ -1206,6 +1401,96 @@
     return marker;
   }
 
+  function createMarkerDefs(prefix) {
+    const defs = document.createElementNS(SVG_NS, 'defs');
+    const markerPalette = [
+      ['default', '#94a3b8'],
+      ['intra', '#7dd3fc'],
+      ['guarded', '#34d399'],
+      ['unguarded', '#f87171'],
+      ['added', '#4ade80'],
+      ['modified', '#fbbf24'],
+      ['removed', '#fb7185'],
+    ];
+    for (const [suffix, color] of markerPalette) {
+      defs.appendChild(createArrowMarker(prefix + suffix, color));
+    }
+    return defs;
+  }
+
+  const EDGE_KIND_ACCESSIBLE = {
+    routes_to: 'routes to',
+    guards: 'guards',
+    calls: 'calls',
+    reads_writes: 'reads or writes',
+  };
+
+  function edgeAriaLabel(e) {
+    const kindDesc = (e.kind && Object.prototype.hasOwnProperty.call(EDGE_KIND_ACCESSIBLE, e.kind))
+      ? EDGE_KIND_ACCESSIBLE[e.kind]
+      : (e.kind || 'calls');
+    return 'Edge ' + e.from + ' ' + kindDesc + ' ' + e.to + ' (' + (e.kind || 'calls') + (e.unguarded_risk ? ', unguarded risk' : '') + ')';
+  }
+
+  function selectEdgeByKey(e) {
+    state.selectedEdgeKey = edgeKey(e);
+    state.selectedNodeId = '';
+    state.hoveredNodeId = '';
+    renderSliceCanvas();
+    renderInspector();
+    announce('Inspecting edge ' + e.from + ' to ' + e.to);
+  }
+
+  function bindSvgButton(targetEl, onActivate, hoverNodeId) {
+    targetEl.addEventListener('click', (ev) => {
+      if (state.callflowSuppressClick) {
+        ev.stopPropagation();
+        return;
+      }
+      onActivate();
+    });
+    targetEl.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Enter') {
+        ev.preventDefault();
+        onActivate();
+      } else if (ev.key === ' ') {
+        ev.preventDefault();
+      }
+    });
+    targetEl.addEventListener('keyup', (ev) => {
+      if (ev.key === ' ') {
+        ev.preventDefault();
+        onActivate();
+      }
+    });
+    if (hoverNodeId) {
+      targetEl.addEventListener('mouseenter', () => {
+        if (state.hoveredNodeId !== hoverNodeId) {
+          state.hoveredNodeId = hoverNodeId;
+          applyPathHighlight();
+        }
+      });
+      targetEl.addEventListener('mouseleave', () => {
+        if (state.hoveredNodeId === hoverNodeId) {
+          state.hoveredNodeId = '';
+          applyPathHighlight();
+        }
+      });
+      targetEl.addEventListener('focus', () => {
+        if (state.hoveredNodeId !== hoverNodeId) {
+          state.hoveredNodeId = hoverNodeId;
+          applyPathHighlight();
+        }
+      });
+      targetEl.addEventListener('blur', () => {
+        if (state.hoveredNodeId === hoverNodeId) {
+          state.hoveredNodeId = '';
+          applyPathHighlight();
+        }
+      });
+    }
+  }
+
   function drawEdgeOverlay() {
     const svg = dom.edgeLayer;
     const stage = dom.swimlaneStage;
@@ -1222,21 +1507,7 @@
       }
     }
 
-    const defs = document.createElementNS(SVG_NS, 'defs');
-    const markerPalette = [
-      ['arrow-default', '#94a3b8'],
-      ['arrow-intra', '#7dd3fc'],
-      ['arrow-guarded', '#34d399'],
-      ['arrow-unguarded', '#f87171'],
-      ['arrow-added', '#4ade80'],
-      ['arrow-modified', '#fbbf24'],
-      ['arrow-removed', '#fb7185'],
-    ];
-    for (const [id, color] of markerPalette) {
-      defs.appendChild(createArrowMarker(id, color));
-    }
-
-    const children = [defs];
+    const children = [createMarkerDefs('arrow-')];
     const intraCountByLane = new Map();
     const edgePaths = [];
     let maxExtentX = width;
@@ -1294,7 +1565,7 @@
       path.setAttribute('d', d);
       path.setAttribute('tabindex', '0');
       path.setAttribute('role', 'button');
-      path.setAttribute('aria-label', 'Edge ' + e.from + ' to ' + e.to + ' (' + e.kind + (e.unguarded_risk ? ', unguarded risk' : '') + ')');
+      path.setAttribute('aria-label', edgeAriaLabel(e));
 
       const key = edgeKey(e);
       path.dataset.edgeKey = key;
@@ -1321,22 +1592,7 @@
 
       path.setAttribute('class', classes.join(' '));
       path.setAttribute('marker-end', 'url(#' + markerId + ')');
-
-      const selectEdge = () => {
-        state.selectedEdgeKey = key;
-        state.selectedNodeId = '';
-        state.hoveredNodeId = '';
-        renderSwimlane();
-        renderInspector();
-        announce('Inspecting edge ' + e.from + ' to ' + e.to);
-      };
-      path.addEventListener('click', selectEdge);
-      path.addEventListener('keydown', (ev) => {
-        if (ev.key === 'Enter' || ev.key === ' ') {
-          ev.preventDefault();
-          selectEdge();
-        }
-      });
+      bindSvgButton(path, () => selectEdgeByKey(e), '');
 
       children.push(path);
       edgePaths.push(path);
@@ -1352,6 +1608,883 @@
     applyPathHighlight();
   }
 
+  function truncateDagText(str, maxLen) {
+    const s = String(str || '');
+    if (s.length <= maxLen) return s;
+    return s.slice(0, Math.max(1, maxLen - 1)) + '…';
+  }
+
+  function computeCallFlowLayout(sl) {
+    const displayGraph = collectSliceDisplayGraph(sl);
+    const nodes = displayGraph.nodes;
+    const edges = displayGraph.edges;
+    const nodeById = displayGraph.nodeById;
+
+    if (nodes.length === 0) {
+      return {
+        empty: true,
+        nodes: [],
+        edges: [],
+        columns: [],
+        depthCount: 0,
+        cycleCount: 0,
+        width: 0,
+        height: 0,
+      };
+    }
+
+    const fwd = new Map();
+    const rev = new Map();
+    for (const n of nodes) {
+      fwd.set(n.id, []);
+      rev.set(n.id, []);
+    }
+    for (const e of edges) {
+      if (e.from !== e.to) {
+        if (fwd.has(e.from) && !fwd.get(e.from).includes(e.to)) {
+          fwd.get(e.from).push(e.to);
+        }
+        if (rev.has(e.to) && !rev.get(e.to).includes(e.from)) {
+          rev.get(e.to).push(e.from);
+        }
+      }
+    }
+    for (const list of fwd.values()) list.sort();
+    for (const list of rev.values()) list.sort();
+
+    // 1. visited-bounded BFS depth calculation from surface roots.
+    const depthMap = new Map();
+    const visited = new Set();
+    const queue = [];
+
+    const enqueueSeed = (id, depth) => {
+      if (!id || visited.has(id) || !nodeById.has(id)) return;
+      visited.add(id);
+      depthMap.set(id, depth);
+      queue.push(id);
+    };
+
+    if (sl.entrypoint) {
+      enqueueSeed(sl.entrypoint.id, 0);
+    }
+    const otherSurfaces = nodes
+      .filter((n) => n.layer === 'surface' && (!sl.entrypoint || n.id !== sl.entrypoint.id))
+      .sort((a, b) => a.id.localeCompare(b.id));
+    for (const n of otherSurfaces) {
+      enqueueSeed(n.id, 0);
+    }
+
+    const drainQueue = () => {
+      let qHead = 0;
+      while (qHead < queue.length) {
+        const cur = queue[qHead++];
+        const curDepth = depthMap.get(cur);
+        for (const nextId of fwd.get(cur) || []) {
+          if (!visited.has(nextId)) {
+            visited.add(nextId);
+            depthMap.set(nextId, curDepth + 1);
+            queue.push(nextId);
+          }
+        }
+      }
+    };
+    drainQueue();
+
+    const layerOrder = { surface: 0, middleware: 1, domain: 2, sink: 3 };
+    if (visited.size < nodes.length) {
+      const remaining = nodes
+        .filter((n) => !visited.has(n.id))
+        .sort((a, b) => {
+          const degDiff = ((rev.get(a.id) || []).length === 0 ? 0 : 1) - ((rev.get(b.id) || []).length === 0 ? 0 : 1);
+          if (degDiff !== 0) return degDiff;
+          const la = layerOrder[a.layer] ?? 9;
+          const lb = layerOrder[b.layer] ?? 9;
+          if (la !== lb) return la - lb;
+          return a.id.localeCompare(b.id);
+        });
+      for (const seed of remaining) {
+        if (visited.has(seed.id)) continue;
+        const childDepths = (fwd.get(seed.id) || [])
+          .filter((cid) => depthMap.has(cid))
+          .map((cid) => depthMap.get(cid));
+        const seedDepth = childDepths.length > 0 ? Math.max(0, Math.min(...childDepths) - 1) : 0;
+        enqueueSeed(seed.id, seedDepth);
+        drainQueue();
+      }
+    }
+
+    // 2. Group nodes by BFS depth column and sort via parent barycenter to minimize crossings.
+    let maxDepth = 0;
+    for (const d of depthMap.values()) {
+      if (d > maxDepth) maxDepth = d;
+    }
+    const columns = Array.from({ length: maxDepth + 1 }, () => []);
+    for (const n of nodes) {
+      const d = depthMap.get(n.id) ?? 0;
+      columns[d].push(n);
+    }
+
+    const rowIdxById = new Map();
+    for (let d = 0; d <= maxDepth; d++) {
+      columns[d].sort((a, b) => {
+        if (d > 0) {
+          const barycenter = (id) => {
+            const parents = (rev.get(id) || []).filter((pid) => (depthMap.get(pid) ?? d) < d && rowIdxById.has(pid));
+            if (parents.length === 0) return Number.POSITIVE_INFINITY;
+            let sum = 0;
+            for (const pid of parents) sum += rowIdxById.get(pid);
+            return sum / parents.length;
+          };
+          const ba = barycenter(a.id);
+          const bb = barycenter(b.id);
+          if (ba !== bb) return ba - bb;
+        }
+        const la = layerOrder[a.layer] ?? 9;
+        const lb = layerOrder[b.layer] ?? 9;
+        if (la !== lb) return la - lb;
+        const nc = (a.name || a.id).localeCompare(b.name || b.id);
+        if (nc !== 0) return nc;
+        return a.id.localeCompare(b.id);
+      });
+      columns[d].forEach((n, idx) => rowIdxById.set(n.id, idx));
+    }
+
+    // 3. Classify edges and size corridors dynamically for zero card-over-line occlusion.
+    const intraCountByCol = new Array(maxDepth + 1).fill(0);
+    let skipTotal = 0;
+    let backTotal = 0;
+    let cycleCount = 0;
+    let backToZero = false;
+
+    const classifiedEdges = edges.map((e) => {
+      const fd = depthMap.get(e.from) ?? 0;
+      const td = depthMap.get(e.to) ?? 0;
+      let routeKind = 'adjacent';
+      if (fd === td) {
+        routeKind = 'intra';
+        intraCountByCol[fd] = (intraCountByCol[fd] || 0) + 1;
+        if (e.from === e.to) cycleCount++;
+      } else if (td < fd) {
+        routeKind = 'back';
+        backTotal++;
+        cycleCount++;
+        if (td === 0) backToZero = true;
+      } else if (td > fd + 1) {
+        routeKind = 'skip';
+        skipTotal++;
+      }
+      return { edge: e, key: edgeKey(e), fromDepth: fd, toDepth: td, routeKind };
+    });
+
+    const LEFT_MARGIN = backToZero ? 72 : 36;
+    const TOP_HEADER_H = 44;
+    const TRACK_STEP = 28;
+    const TOP_MARGIN = TOP_HEADER_H + (skipTotal > 0 ? 32 + skipTotal * TRACK_STEP : 20);
+
+    const colGap = new Array(maxDepth + 1).fill(CALLFLOW_BASE_COL_GAP);
+    for (let d = 0; d <= maxDepth; d++) {
+      const kIntra = Math.min(intraCountByCol[d] || 0, 10);
+      if (kIntra > 0) {
+        colGap[d] = Math.max(CALLFLOW_BASE_COL_GAP, 130 + kIntra * 20);
+      }
+    }
+    const colX = new Array(maxDepth + 1).fill(LEFT_MARGIN);
+    for (let d = 1; d <= maxDepth; d++) {
+      colX[d] = colX[d - 1] + CALLFLOW_NODE_W + colGap[d - 1];
+    }
+
+    const boxById = new Map();
+    const layoutNodes = [];
+    let maxColBottom = TOP_MARGIN + CALLFLOW_NODE_H;
+    for (let d = 0; d <= maxDepth; d++) {
+      const colNodes = columns[d];
+      colNodes.forEach((n, rowIdx) => {
+        const x = colX[d];
+        const y = TOP_MARGIN + rowIdx * (CALLFLOW_NODE_H + CALLFLOW_ROW_GAP);
+        const box = {
+          node: n,
+          depth: d,
+          row: rowIdx,
+          x,
+          y,
+          w: CALLFLOW_NODE_W,
+          h: CALLFLOW_NODE_H,
+        };
+        boxById.set(n.id, box);
+        layoutNodes.push(box);
+        maxColBottom = Math.max(maxColBottom, y + CALLFLOW_NODE_H);
+      });
+    }
+
+    // 4. Distribute outgoing and incoming port offsets along node edges by partner Y.
+    const outPortsByNode = new Map();
+    const inLeftPortsByNode = new Map();
+    const inRightPortsByNode = new Map();
+    for (const n of nodes) {
+      outPortsByNode.set(n.id, []);
+      inLeftPortsByNode.set(n.id, []);
+      inRightPortsByNode.set(n.id, []);
+    }
+    for (const ce of classifiedEdges) {
+      if (ce.edge.from === ce.edge.to) continue;
+      outPortsByNode.get(ce.edge.from).push(ce);
+      if (ce.routeKind === 'intra') {
+        inRightPortsByNode.get(ce.edge.to).push(ce);
+      } else {
+        inLeftPortsByNode.get(ce.edge.to).push(ce);
+      }
+    }
+
+    const assignPorts = (list, getPartnerId, nodeId, portMap) => {
+      const box = boxById.get(nodeId);
+      if (!box || list.length === 0) return;
+      list.sort((a, b) => {
+        const pa = boxById.get(getPartnerId(a));
+        const pb = boxById.get(getPartnerId(b));
+        const ya = pa ? pa.y : 0;
+        const yb = pb ? pb.y : 0;
+        if (ya !== yb) return ya - yb;
+        return a.key.localeCompare(b.key);
+      });
+      const count = list.length;
+      const usableTop = box.y + 20;
+      const usableBottom = box.y + box.h - 20;
+      list.forEach((ce, idx) => {
+        const y = count === 1
+          ? box.y + box.h / 2
+          : usableTop + ((usableBottom - usableTop) * idx) / (count - 1);
+        portMap.set(ce.key, y);
+      });
+    };
+
+    const outPortY = new Map();
+    const inPortY = new Map();
+    for (const n of nodes) {
+      assignPorts(outPortsByNode.get(n.id), (ce) => ce.edge.to, n.id, outPortY);
+      assignPorts(inLeftPortsByNode.get(n.id), (ce) => ce.edge.from, n.id, inPortY);
+      assignPorts(inRightPortsByNode.get(n.id), (ce) => ce.edge.from, n.id, inPortY);
+    }
+
+    // 5. Route edges across unobstructed gaps and top/bottom corridors.
+    const skipList = classifiedEdges
+      .filter((ce) => ce.routeKind === 'skip')
+      .sort((a, b) => {
+        const spanDiff = (a.toDepth - a.fromDepth) - (b.toDepth - b.fromDepth);
+        if (spanDiff !== 0) return spanDiff;
+        return (boxById.get(a.edge.from).y) - (boxById.get(b.edge.from).y);
+      });
+    const skipIndexByKey = new Map();
+    skipList.forEach((ce, idx) => skipIndexByKey.set(ce.key, idx));
+
+    const backList = classifiedEdges
+      .filter((ce) => ce.routeKind === 'back')
+      .sort((a, b) => {
+        const spanDiff = (a.fromDepth - a.toDepth) - (b.fromDepth - b.toDepth);
+        if (spanDiff !== 0) return spanDiff;
+        return (boxById.get(a.edge.from).y) - (boxById.get(b.edge.from).y);
+      });
+    const backIndexByKey = new Map();
+    backList.forEach((ce, idx) => backIndexByKey.set(ce.key, idx));
+
+    const intraCursorByCol = new Map();
+    const placedLabels = [];
+    const layoutEdges = [];
+    let maxExtentX = colX[maxDepth] + CALLFLOW_NODE_W + (intraCountByCol[maxDepth] > 0 ? colGap[maxDepth] : 48);
+
+    const collidesWithLabels = (lx, ly, pillW) => {
+      for (const prev of placedLabels) {
+        if (Math.abs(lx - prev.lx) < (pillW + prev.pillW) / 2 + 8 && Math.abs(ly - prev.ly) < 22) {
+          return true;
+        }
+      }
+      return false;
+    };
+
+    const cubicPoint = (p0x, p0y, p1x, p1y, p2x, p2y, p3x, p3y, t) => {
+      const mt = 1 - t;
+      const mt2 = mt * mt;
+      const t2 = t * t;
+      return {
+        x: mt2 * mt * p0x + 3 * mt2 * t * p1x + 3 * mt * t2 * p2x + t2 * t * p3x,
+        y: mt2 * mt * p0y + 3 * mt2 * t * p1y + 3 * mt * t2 * p2y + t2 * t * p3y,
+      };
+    };
+
+    for (const ce of classifiedEdges) {
+      const e = ce.edge;
+      const fromBox = boxById.get(e.from);
+      const toBox = boxById.get(e.to);
+      if (!fromBox || !toBox) continue;
+
+      const labelText = e.kind || 'calls';
+      const pillW = Math.max(54, labelText.length * 6.8 + 16);
+      const y1 = e.from === e.to ? (fromBox.y + fromBox.h / 2) : (outPortY.get(ce.key) ?? (fromBox.y + fromBox.h / 2));
+      const y2 = e.from === e.to ? (toBox.y + toBox.h / 2) : (inPortY.get(ce.key) ?? (toBox.y + toBox.h / 2));
+
+      let d = '';
+      let lx = 0;
+      let ly = 0;
+
+      if (ce.routeKind === 'intra') {
+        const idx = intraCursorByCol.get(ce.fromDepth) || 0;
+        intraCursorByCol.set(ce.fromDepth, idx + 1);
+        const railIdx = idx % 10;
+        const x1 = fromBox.x + fromBox.w;
+        const x2 = toBox.x + toBox.w + 4;
+        const railX = Math.max(x1, x2) + (e.from === e.to ? 42 : 34) + railIdx * 18;
+        maxExtentX = Math.max(maxExtentX, railX + pillW + 24);
+
+        if (e.from === e.to) {
+          d = `M ${x1} ${y1 - 8} C ${railX} ${y1 - 24}, ${railX} ${y1 + 24}, ${x2} ${y1 + 8}`;
+          lx = railX * 0.75 + x1 * 0.25 + 10;
+          ly = y1;
+        } else {
+          d = `M ${x1} ${y1} C ${railX} ${y1}, ${railX} ${y2}, ${x2} ${y2}`;
+          lx = railX * 0.75 + x1 * 0.25;
+          ly = (y1 + y2) / 2;
+        }
+        const minLx = x1 + pillW / 2 + 8;
+        const maxLx = ce.fromDepth < maxDepth ? (colX[ce.fromDepth + 1] - pillW / 2 - 8) : (maxExtentX - pillW / 2 - 8);
+        lx = Math.max(minLx, Math.min(maxLx, lx));
+        const baseLy = ly;
+        for (const dy of [0, -24, 24, -48, 48]) {
+          if (!collidesWithLabels(lx, baseLy + dy, pillW)) {
+            ly = baseLy + dy;
+            break;
+          }
+        }
+      } else if (ce.routeKind === 'skip') {
+        const skipIdx = skipIndexByKey.get(ce.key) || 0;
+        const laneY = TOP_MARGIN - 26 - skipIdx * TRACK_STEP;
+        const x1 = fromBox.x + fromBox.w;
+        const x2 = toBox.x - 4;
+        const exitX = x1 + 18 + (skipIdx % 6) * 8;
+        const entryX = toBox.x - 20 - (skipIdx % 6) * 8;
+        const r = 10;
+        d = [
+          'M', x1, y1,
+          'L', exitX - r, y1,
+          'Q', exitX, y1, exitX, y1 - r,
+          'L', exitX, laneY + r,
+          'Q', exitX, laneY, exitX + r, laneY,
+          'L', entryX - r, laneY,
+          'Q', entryX, laneY, entryX, laneY + r,
+          'L', entryX, y2 - r,
+          'Q', entryX, y2, entryX + r, y2,
+          'L', x2, y2,
+        ].join(' ');
+        lx = (exitX + entryX) / 2;
+        ly = laneY;
+      } else if (ce.routeKind === 'back') {
+        const backIdx = backIndexByKey.get(ce.key) || 0;
+        const laneY = maxColBottom + 28 + backIdx * TRACK_STEP;
+        const x1 = fromBox.x + fromBox.w;
+        const x2 = toBox.x - 4;
+        const exitX = x1 + 18 + (backIdx % 6) * 8;
+        const entryX = toBox.x - 20 - (backIdx % 6) * 8;
+        const r = 10;
+        maxExtentX = Math.max(maxExtentX, exitX + 24);
+        d = [
+          'M', x1, y1,
+          'L', exitX - r, y1,
+          'Q', exitX, y1, exitX, y1 + r,
+          'L', exitX, laneY - r,
+          'Q', exitX, laneY, exitX - r, laneY,
+          'L', entryX + r, laneY,
+          'Q', entryX, laneY, entryX, laneY - r,
+          'L', entryX, y2 + r,
+          'Q', entryX, y2, entryX + r, y2,
+          'L', x2, y2,
+        ].join(' ');
+        lx = (exitX + entryX) / 2;
+        ly = laneY;
+      } else {
+        const x1 = fromBox.x + fromBox.w;
+        const x2 = toBox.x - 4;
+        const span = x2 - x1;
+        const cx1 = x1 + span * 0.45;
+        const cx2 = x2 - span * 0.45;
+        d = `M ${x1} ${y1} C ${cx1} ${y1}, ${cx2} ${y2}, ${x2} ${y2}`;
+
+        const minLx = x1 + pillW / 2 + 8;
+        const maxLx = x2 - pillW / 2 - 8;
+        let placed = false;
+        for (const t of [0.5, 0.36, 0.64, 0.28, 0.72]) {
+          const pt = cubicPoint(x1, y1, cx1, y1, cx2, y2, x2, y2, t);
+          const candX = Math.max(minLx, Math.min(maxLx, pt.x));
+          if (!collidesWithLabels(candX, pt.y, pillW)) {
+            lx = candX;
+            ly = pt.y;
+            placed = true;
+            break;
+          }
+        }
+        if (!placed) {
+          const midPt = cubicPoint(x1, y1, cx1, y1, cx2, y2, x2, y2, 0.5);
+          lx = Math.max(minLx, Math.min(maxLx, midPt.x));
+          ly = midPt.y;
+          for (const dy of [-24, 24, -48, 48]) {
+            if (!collidesWithLabels(lx, midPt.y + dy, pillW)) {
+              ly = midPt.y + dy;
+              break;
+            }
+          }
+        }
+      }
+
+      placedLabels.push({ lx, ly, pillW });
+      layoutEdges.push({
+        edge: e,
+        key: ce.key,
+        routeKind: ce.routeKind,
+        d,
+        lx,
+        ly,
+        pillW,
+        labelText,
+      });
+    }
+
+    const totalHeight = Math.max(
+      maxColBottom + (backTotal > 0 ? 40 + backTotal * TRACK_STEP : 36),
+      260
+    );
+    const totalWidth = Math.max(Math.ceil(maxExtentX), 480);
+
+    const depthCols = columns.map((colNodes, d) => ({
+      depth: d,
+      x: colX[d],
+      w: CALLFLOW_NODE_W,
+      count: colNodes.length,
+    }));
+
+    return {
+      empty: false,
+      nodes: layoutNodes,
+      edges: layoutEdges,
+      columns: depthCols,
+      depthCount: maxDepth + 1,
+      cycleCount,
+      topMargin: TOP_MARGIN,
+      width: totalWidth,
+      height: totalHeight,
+      truncated: displayGraph.truncated,
+    };
+  }
+
+  function updateCallFlowSvgViewportBox() {
+    if (!dom.callflowSvg || !dom.callflowViewportWrap) return { w: 960, h: 520, measured: false };
+    const measured = dom.callflowViewportWrap.clientWidth > 0 && dom.callflowViewportWrap.clientHeight > 0;
+    const w = Math.max(320, dom.callflowViewportWrap.clientWidth || 960);
+    const h = Math.max(320, dom.callflowViewportWrap.clientHeight || 520);
+    dom.callflowSvg.setAttribute('viewBox', '0 0 ' + w + ' ' + h);
+    return { w, h, measured };
+  }
+
+  function applyCallFlowTransform() {
+    const tr = state.callflowTransform;
+    if (state.callflowViewportEl) {
+      state.callflowViewportEl.setAttribute(
+        'transform',
+        'translate(' + tr.x.toFixed(2) + ' ' + tr.y.toFixed(2) + ') scale(' + tr.scale.toFixed(4) + ')'
+      );
+    }
+    if (dom.callflowZoomReadout) {
+      dom.callflowZoomReadout.textContent = Math.round(tr.scale * 100) + '%';
+    }
+  }
+
+  function fitCallFlowView() {
+    const layout = state.callflowLayout;
+    if (!layout || layout.empty) return;
+    const { w, h, measured } = updateCallFlowSvgViewportBox();
+    const pad = 24;
+    const scaleX = (w - pad * 2) / Math.max(1, layout.width);
+    const scaleY = (h - pad * 2) / Math.max(1, layout.height);
+    const nextScale = Math.min(1.15, Math.max(CALLFLOW_MIN_SCALE, Math.min(scaleX, scaleY)));
+    const tx = Math.max(pad, (w - layout.width * nextScale) / 2);
+    const ty = Math.max(pad, (h - layout.height * nextScale) / 2);
+    state.callflowTransform = {
+      x: tx,
+      y: ty,
+      scale: nextScale,
+      fittedSliceId: state.activeSliceId,
+      hadLayoutBox: measured,
+    };
+    applyCallFlowTransform();
+  }
+
+  function resetCallFlowView() {
+    const { measured } = updateCallFlowSvgViewportBox();
+    state.callflowTransform = {
+      x: 20,
+      y: 20,
+      scale: 1,
+      fittedSliceId: state.activeSliceId,
+      hadLayoutBox: measured,
+    };
+    applyCallFlowTransform();
+  }
+
+  function zoomCallFlowBy(factor, anchorX, anchorY) {
+    const { w, h } = updateCallFlowSvgViewportBox();
+    const tr = state.callflowTransform;
+    const cx = typeof anchorX === 'number' ? anchorX : w / 2;
+    const cy = typeof anchorY === 'number' ? anchorY : h / 2;
+    const nextScale = Math.min(CALLFLOW_MAX_SCALE, Math.max(CALLFLOW_MIN_SCALE, tr.scale * factor));
+    const ratio = nextScale / tr.scale;
+    tr.x = cx - (cx - tr.x) * ratio;
+    tr.y = cy - (cy - tr.y) * ratio;
+    tr.scale = nextScale;
+    applyCallFlowTransform();
+  }
+
+  function buildDagNodeElement(box, unguardedTargets, blastOrigins, blastTargetId) {
+    const n = box.node;
+    const g = document.createElementNS(SVG_NS, 'g');
+    const classes = ['dag-node', 'layer-' + (n.layer || 'domain')];
+    const secFlags = collectNodeSecurityFlags(n);
+    const isUnguarded = n.layer === 'sink' && unguardedTargets.has(n.id);
+
+    if (n.id === state.selectedNodeId) classes.push('is-selected');
+    if (n.id === blastTargetId) classes.push('is-blast-target');
+    if (blastOrigins.has(n.id)) classes.push('is-blast-origin');
+    if (isUnguarded || secFlags.high.length > 0) classes.push('is-unguarded-sink');
+    else if (secFlags.warn.length > 0) classes.push('is-warn-node');
+    if (state.mode === 'diff' && n.diff_state) classes.push('diff-' + n.diff_state);
+
+    const filterDimmed = isNodeFilterDimmed(n);
+    g.dataset.filterDimmed = filterDimmed ? 'true' : 'false';
+    if (filterDimmed) classes.push('is-dimmed');
+
+    g.setAttribute('class', classes.join(' '));
+    g.setAttribute('transform', 'translate(' + box.x + ' ' + box.y + ')');
+    g.setAttribute('tabindex', '0');
+    g.setAttribute('role', 'button');
+    g.dataset.nodeId = n.id;
+
+    let statusText = '';
+    let statusTone = '';
+    if (isUnguarded) {
+      statusText = 'UNGUARDED';
+      statusTone = 'is-danger';
+    } else if (secFlags.high.length > 0) {
+      statusText = 'HIGH';
+      statusTone = 'is-danger';
+    } else if (secFlags.warn.length > 0) {
+      statusText = 'WARN';
+      statusTone = 'is-warn';
+    } else if (n.layer === 'sink' || (n.controls || []).length > 0) {
+      statusText = 'GUARDED';
+      statusTone = 'is-safe';
+    }
+
+    const locText = n.file ? (n.file + (n.start_line ? ':' + n.start_line : '')) : n.id;
+    const ariaParts = [
+      'Depth ' + box.depth,
+      n.layer,
+      n.name,
+      locText,
+    ];
+    if (statusText) ariaParts.push(statusText);
+    g.setAttribute('aria-label', ariaParts.join(', '));
+
+    const tip = document.createElementNS(SVG_NS, 'title');
+    tip.textContent = n.name + ' (' + locText + ')' + (statusText ? ' [' + statusText + ']' : '');
+    g.appendChild(tip);
+
+    const rect = document.createElementNS(SVG_NS, 'rect');
+    rect.setAttribute('class', 'dag-node-box');
+    rect.setAttribute('x', '0');
+    rect.setAttribute('y', '0');
+    rect.setAttribute('width', String(box.w));
+    rect.setAttribute('height', String(box.h));
+    rect.setAttribute('rx', '8');
+    rect.setAttribute('ry', '8');
+    g.appendChild(rect);
+
+    const accent = document.createElementNS(SVG_NS, 'rect');
+    accent.setAttribute('class', 'dag-node-accent');
+    accent.setAttribute('x', '0');
+    accent.setAttribute('y', '0');
+    accent.setAttribute('width', '5');
+    accent.setAttribute('height', String(box.h));
+    accent.setAttribute('rx', '3');
+    g.appendChild(accent);
+
+    const metaLbl = document.createElementNS(SVG_NS, 'text');
+    metaLbl.setAttribute('class', 'dag-node-meta');
+    metaLbl.setAttribute('x', '14');
+    metaLbl.setAttribute('y', '20');
+    const kindTag = n.sink_class ? ('sink:' + n.sink_class) : (n.kind || n.layer);
+    metaLbl.textContent = 'D' + box.depth + ' · ' + truncateDagText(kindTag, 18);
+    g.appendChild(metaLbl);
+
+    if (statusText) {
+      const badgeW = Math.max(46, statusText.length * 6.4 + 12);
+      const badgeX = box.w - badgeW - 10;
+      const badgeBg = document.createElementNS(SVG_NS, 'rect');
+      badgeBg.setAttribute('class', 'dag-status-bg ' + statusTone);
+      badgeBg.setAttribute('x', String(badgeX));
+      badgeBg.setAttribute('y', '8');
+      badgeBg.setAttribute('width', String(badgeW));
+      badgeBg.setAttribute('height', '17');
+      badgeBg.setAttribute('rx', '8.5');
+      g.appendChild(badgeBg);
+
+      const badgeTxt = document.createElementNS(SVG_NS, 'text');
+      badgeTxt.setAttribute('class', 'dag-status-text ' + statusTone);
+      badgeTxt.setAttribute('x', String(badgeX + badgeW / 2));
+      badgeTxt.setAttribute('y', '20');
+      badgeTxt.setAttribute('text-anchor', 'middle');
+      badgeTxt.textContent = statusText;
+      g.appendChild(badgeTxt);
+    }
+
+    const titleEl = document.createElementNS(SVG_NS, 'text');
+    titleEl.setAttribute('class', 'dag-node-title');
+    titleEl.setAttribute('x', '14');
+    titleEl.setAttribute('y', '43');
+    titleEl.textContent = truncateDagText(n.name, 26);
+    g.appendChild(titleEl);
+
+    const locEl = document.createElementNS(SVG_NS, 'text');
+    locEl.setAttribute('class', 'dag-node-loc');
+    locEl.setAttribute('x', '14');
+    locEl.setAttribute('y', '62');
+    locEl.textContent = truncateDagText(locText, 32);
+    g.appendChild(locEl);
+
+    const footerEl = document.createElementNS(SVG_NS, 'text');
+    let footerClass = 'dag-node-footer';
+    let footerText = '';
+    const allFlags = secFlags.high.concat(secFlags.warn);
+    if (allFlags.length > 0) {
+      footerText = 'flags: ' + allFlags.join(', ');
+      footerClass += secFlags.high.length > 0 ? ' is-danger' : ' is-warn';
+    } else if ((n.controls || []).length > 0) {
+      footerText = 'ctrl: ' + n.controls.join(', ');
+      footerClass += ' is-safe';
+    } else if ((n.reverse_reachable_from || []).length > 1) {
+      footerText = n.reverse_reachable_from.length + ' callers';
+    } else if (n.diff_state) {
+      footerText = 'diff: ' + n.diff_state;
+    }
+    if (footerText) {
+      footerEl.setAttribute('class', footerClass);
+      footerEl.setAttribute('x', '14');
+      footerEl.setAttribute('y', '80');
+      footerEl.textContent = truncateDagText(footerText, 33);
+      g.appendChild(footerEl);
+    }
+
+    bindSvgButton(g, () => onNodeClicked(n), n.id);
+    return g;
+  }
+
+  function renderCallFlowDAG(slArg) {
+    const sl = slArg !== undefined ? slArg : currentSlice();
+    state.dagNodeMap.clear();
+    state.dagEdgePaths = [];
+    state.dagEdgeLabels = [];
+    state.callflowViewportEl = null;
+
+    if (!sl) {
+      state.callflowLayout = null;
+      if (dom.callflowDepthBadge) dom.callflowDepthBadge.textContent = '0 depths';
+      if (dom.callflowCycleBadge) dom.callflowCycleBadge.hidden = true;
+      if (dom.callflowViewportWrap) dom.callflowViewportWrap.hidden = true;
+      if (dom.callflowEmpty) {
+        dom.callflowEmpty.hidden = false;
+        dom.callflowEmpty.textContent = 'No feature slices available to render.';
+      }
+      dom.callflowSvg.replaceChildren();
+      return;
+    }
+
+    const layout = computeCallFlowLayout(sl);
+    state.callflowLayout = layout;
+
+    if (layout.empty) {
+      if (dom.callflowDepthBadge) dom.callflowDepthBadge.textContent = '0 depths';
+      if (dom.callflowCycleBadge) dom.callflowCycleBadge.hidden = true;
+      if (dom.callflowViewportWrap) dom.callflowViewportWrap.hidden = true;
+      if (dom.callflowEmpty) {
+        dom.callflowEmpty.hidden = false;
+        dom.callflowEmpty.textContent = 'No nodes in this feature slice.';
+      }
+      dom.callflowSvg.replaceChildren();
+      return;
+    }
+
+    if (dom.callflowViewportWrap) dom.callflowViewportWrap.hidden = false;
+    if (dom.callflowEmpty) dom.callflowEmpty.hidden = true;
+    if (dom.callflowDepthBadge) {
+      dom.callflowDepthBadge.textContent = layout.depthCount + ' BFS depth' + (layout.depthCount === 1 ? '' : 's') + (layout.truncated ? ' (capped)' : '');
+    }
+    if (dom.callflowCycleBadge) {
+      if (layout.cycleCount > 0) {
+        dom.callflowCycleBadge.hidden = false;
+        dom.callflowCycleBadge.textContent = layout.cycleCount + ' back-edge' + (layout.cycleCount === 1 ? '' : 's');
+      } else {
+        dom.callflowCycleBadge.hidden = true;
+      }
+    }
+
+    const svg = dom.callflowSvg;
+    const defs = createMarkerDefs('cf-arrow-');
+    const viewport = document.createElementNS(SVG_NS, 'g');
+    viewport.setAttribute('id', 'callflow-viewport');
+    state.callflowViewportEl = viewport;
+
+    const guidesLayer = document.createElementNS(SVG_NS, 'g');
+    guidesLayer.setAttribute('class', 'dag-depth-guides');
+    const bandHeight = Math.max(120, layout.height - 24);
+    for (const col of layout.columns) {
+      const band = document.createElementNS(SVG_NS, 'rect');
+      band.setAttribute('class', 'dag-depth-band');
+      band.setAttribute('x', String(col.x - 10));
+      band.setAttribute('y', '12');
+      band.setAttribute('width', String(col.w + 20));
+      band.setAttribute('height', String(bandHeight));
+      band.setAttribute('rx', '10');
+      guidesLayer.appendChild(band);
+
+      const lbl = document.createElementNS(SVG_NS, 'text');
+      lbl.setAttribute('class', 'dag-depth-label');
+      lbl.setAttribute('x', String(col.x));
+      lbl.setAttribute('y', '30');
+      lbl.textContent = 'Depth ' + col.depth + ' (' + col.count + ')';
+      guidesLayer.appendChild(lbl);
+    }
+
+    const edgesLayer = document.createElementNS(SVG_NS, 'g');
+    edgesLayer.setAttribute('class', 'dag-edges-layer');
+    const labelsLayer = document.createElementNS(SVG_NS, 'g');
+    labelsLayer.setAttribute('class', 'dag-edge-labels-layer');
+
+    const unguardedTargets = new Set();
+    for (const le of layout.edges) {
+      const e = le.edge;
+      if (e.unguarded_risk) {
+        unguardedTargets.add(e.to);
+      }
+
+      const path = document.createElementNS(SVG_NS, 'path');
+      path.setAttribute('d', le.d);
+      path.setAttribute('tabindex', '0');
+      path.setAttribute('role', 'button');
+      path.setAttribute('aria-label', edgeAriaLabel(e));
+      path.dataset.edgeKey = le.key;
+
+      const edgeClasses = ['dag-edge'];
+      const labelClasses = ['dag-edge-label'];
+      let markerSuffix = 'default';
+
+      if (le.routeKind === 'intra') {
+        edgeClasses.push('edge-intra');
+        labelClasses.push('is-intra');
+        markerSuffix = 'intra';
+      } else if (le.routeKind === 'back') {
+        edgeClasses.push('edge-back');
+        labelClasses.push('is-back');
+        markerSuffix = 'intra';
+      }
+
+      if (e.unguarded_risk) {
+        edgeClasses.push('edge-unguarded');
+        labelClasses.push('is-unguarded');
+        markerSuffix = 'unguarded';
+      } else if ((e.controls || []).length > 0) {
+        edgeClasses.push('edge-guarded');
+        labelClasses.push('is-guarded');
+        markerSuffix = 'guarded';
+      }
+
+      if (state.mode === 'diff' && e.diff_state) {
+        edgeClasses.push('edge-diff-' + e.diff_state);
+        markerSuffix = e.diff_state;
+      }
+
+      path.setAttribute('class', edgeClasses.join(' '));
+      path.setAttribute('marker-end', 'url(#cf-arrow-' + markerSuffix + ')');
+      bindSvgButton(path, () => selectEdgeByKey(e), '');
+      edgesLayer.appendChild(path);
+      state.dagEdgePaths.push(path);
+
+      const lblGroup = document.createElementNS(SVG_NS, 'g');
+      lblGroup.setAttribute('class', labelClasses.join(' '));
+      lblGroup.setAttribute('transform', 'translate(' + le.lx.toFixed(1) + ' ' + le.ly.toFixed(1) + ')');
+      lblGroup.setAttribute('tabindex', '0');
+      lblGroup.setAttribute('role', 'button');
+      lblGroup.setAttribute('aria-label', edgeAriaLabel(e));
+      lblGroup.dataset.edgeKey = le.key;
+
+      const lblBg = document.createElementNS(SVG_NS, 'rect');
+      lblBg.setAttribute('class', 'dag-edge-label-bg');
+      lblBg.setAttribute('x', String(-le.pillW / 2));
+      lblBg.setAttribute('y', '-10');
+      lblBg.setAttribute('width', String(le.pillW));
+      lblBg.setAttribute('height', '20');
+      lblBg.setAttribute('rx', '10');
+      lblGroup.appendChild(lblBg);
+
+      const lblText = document.createElementNS(SVG_NS, 'text');
+      lblText.setAttribute('class', 'dag-edge-label-text');
+      lblText.setAttribute('x', '0');
+      lblText.setAttribute('y', '3.5');
+      lblText.setAttribute('text-anchor', 'middle');
+      lblText.textContent = le.labelText;
+      lblGroup.appendChild(lblText);
+
+      bindSvgButton(lblGroup, () => selectEdgeByKey(e), '');
+      labelsLayer.appendChild(lblGroup);
+      state.dagEdgeLabels.push(lblGroup);
+    }
+
+    const blastOrigins = new Set(
+      state.blastRadius ? (state.blastRadius.entrypoints || []).map((ep) => ep.id) : []
+    );
+    const blastTargetId = state.blastRadius && state.blastRadius.target ? state.blastRadius.target.id : '';
+
+    const nodesLayer = document.createElementNS(SVG_NS, 'g');
+    nodesLayer.setAttribute('class', 'dag-nodes-layer');
+    for (const box of layout.nodes) {
+      const nodeEl = buildDagNodeElement(box, unguardedTargets, blastOrigins, blastTargetId);
+      nodesLayer.appendChild(nodeEl);
+      state.dagNodeMap.set(box.node.id, nodeEl);
+    }
+
+    viewport.appendChild(guidesLayer);
+    viewport.appendChild(edgesLayer);
+    viewport.appendChild(nodesLayer);
+    viewport.appendChild(labelsLayer);
+
+    const activeEl = document.activeElement;
+    const priorFocusNodeId = (activeEl && svg.contains(activeEl) && activeEl.dataset) ? (activeEl.dataset.nodeId || '') : '';
+    const priorFocusEdgeKey = (activeEl && svg.contains(activeEl) && activeEl.dataset && !priorFocusNodeId) ? (activeEl.dataset.edgeKey || '') : '';
+
+    const svgTitle = document.createElementNS(SVG_NS, 'title');
+    svgTitle.textContent = 'Topological call-flow DAG for ' + ((sl.entrypoint && sl.entrypoint.name) || sl.feature_id);
+    svg.replaceChildren(svgTitle, defs, viewport);
+
+    updateCallFlowSvgViewportBox();
+    if (state.callflowTransform.fittedSliceId !== sl.feature_id) {
+      fitCallFlowView();
+    } else {
+      applyCallFlowTransform();
+    }
+    applyPathHighlight();
+
+    if (priorFocusNodeId && state.dagNodeMap.has(priorFocusNodeId)) {
+      const target = state.dagNodeMap.get(priorFocusNodeId);
+      if (target && typeof target.focus === 'function') target.focus({ preventScroll: true });
+    } else if (priorFocusEdgeKey) {
+      const target = state.dagEdgePaths.find((p) => p.dataset.edgeKey === priorFocusEdgeKey);
+      if (target && typeof target.focus === 'function') target.focus({ preventScroll: true });
+    }
+  }
+
   async function onNodeClicked(node) {
     state.selectedNodeId = node.id;
     state.selectedEdgeKey = '';
@@ -1359,7 +2492,7 @@
     if (state.mode === 'security' || node.layer === 'sink') {
       await triggerBlastRadius(node.id, false);
     } else {
-      renderSwimlane();
+      renderSliceCanvas();
       renderInspector();
     }
     announce('Inspecting node ' + node.name);
@@ -1733,7 +2866,7 @@
         b.addEventListener('click', () => {
           state.selectedNodeId = targetId;
           state.selectedEdgeKey = '';
-          renderSwimlane();
+          renderSliceCanvas();
           renderInspector();
         });
         btnList.appendChild(b);
@@ -1857,7 +2990,7 @@
           btn.addEventListener('click', () => {
             state.selectedEdgeKey = edgeKey(e);
             state.selectedNodeId = '';
-            renderSwimlane();
+            renderSliceCanvas();
             renderInspector();
           });
           edgeBtns.appendChild(btn);
@@ -2354,10 +3487,16 @@
         renderAll();
       }
       if (state.mode === 'security' && state.securityView !== 'swimlane') return;
-      const card = state.nodeCardMap.get(nodeId);
-      if (card) {
-        card.focus({ preventScroll: false });
-        card.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+      const focusTarget = state.canvasView === 'callflow'
+        ? state.dagNodeMap.get(nodeId)
+        : state.nodeCardMap.get(nodeId);
+      if (focusTarget) {
+        if (typeof focusTarget.focus === 'function') {
+          focusTarget.focus({ preventScroll: false });
+        }
+        if (state.canvasView === 'swimlane' && typeof focusTarget.scrollIntoView === 'function') {
+          focusTarget.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+        }
       }
     } else {
       renderAll();
@@ -2875,9 +4014,14 @@
     }
 
     if (dom.securityDashboard) dom.securityDashboard.hidden = !showDashboard;
-    if (dom.sliceToolbar) dom.sliceToolbar.hidden = showDashboard;
-    if (dom.edgeLegend) dom.edgeLegend.hidden = showDashboard;
-    if (dom.swimlaneStage) dom.swimlaneStage.hidden = showDashboard;
+    if (showDashboard) {
+      if (dom.sliceToolbar) dom.sliceToolbar.hidden = true;
+      if (dom.edgeLegend) dom.edgeLegend.hidden = true;
+      if (dom.swimlaneStage) dom.swimlaneStage.hidden = true;
+      if (dom.callflowStage) dom.callflowStage.hidden = true;
+    } else {
+      syncCanvasViewVisibility();
+    }
 
     if (!isSecurityMode) return;
 
@@ -2923,6 +4067,167 @@
     });
   }
 
+  for (const tab of dom.canvasViewTabs) {
+    tab.addEventListener('click', () => {
+      setCanvasView(tab.dataset.canvasView, false);
+    });
+    tab.addEventListener('keydown', (ev) => {
+      const idx = dom.canvasViewTabs.indexOf(tab);
+      let nextIdx = -1;
+      if (ev.key === 'ArrowRight') nextIdx = (idx + 1) % dom.canvasViewTabs.length;
+      else if (ev.key === 'ArrowLeft') nextIdx = (idx - 1 + dom.canvasViewTabs.length) % dom.canvasViewTabs.length;
+      else if (ev.key === 'Home') nextIdx = 0;
+      else if (ev.key === 'End') nextIdx = dom.canvasViewTabs.length - 1;
+      if (nextIdx >= 0) {
+        ev.preventDefault();
+        setCanvasView(dom.canvasViewTabs[nextIdx].dataset.canvasView, true);
+      }
+    });
+  }
+
+  if (dom.callflowZoomInBtn) {
+    dom.callflowZoomInBtn.addEventListener('click', () => {
+      zoomCallFlowBy(1.2);
+      announce('Zoomed in call flow to ' + Math.round(state.callflowTransform.scale * 100) + '%.');
+    });
+  }
+
+  if (dom.callflowZoomOutBtn) {
+    dom.callflowZoomOutBtn.addEventListener('click', () => {
+      zoomCallFlowBy(1 / 1.2);
+      announce('Zoomed out call flow to ' + Math.round(state.callflowTransform.scale * 100) + '%.');
+    });
+  }
+
+  if (dom.callflowZoomFitBtn) {
+    dom.callflowZoomFitBtn.addEventListener('click', () => {
+      fitCallFlowView();
+      announce('Fit call-flow DAG to viewport.');
+    });
+  }
+
+  if (dom.callflowZoomResetBtn) {
+    dom.callflowZoomResetBtn.addEventListener('click', () => {
+      resetCallFlowView();
+      announce('Reset call-flow zoom to 100%.');
+    });
+  }
+
+  if (dom.callflowViewportWrap) {
+    let panSession = null;
+
+    dom.callflowViewportWrap.addEventListener('pointerdown', (ev) => {
+      if (ev.button !== 0) return;
+      const hitInteractive = ev.target && ev.target.closest('.dag-node, .dag-edge, .dag-edge-label');
+      panSession = {
+        pointerId: ev.pointerId,
+        startX: ev.clientX,
+        startY: ev.clientY,
+        originX: state.callflowTransform.x,
+        originY: state.callflowTransform.y,
+        dragging: !hitInteractive,
+      };
+      if (panSession.dragging) {
+        dom.callflowViewportWrap.classList.add('is-panning');
+        if (typeof dom.callflowViewportWrap.setPointerCapture === 'function') {
+          try {
+            dom.callflowViewportWrap.setPointerCapture(ev.pointerId);
+          } catch (_) {
+            // ignore unsupported capture
+          }
+        }
+      }
+    });
+
+    dom.callflowViewportWrap.addEventListener('pointermove', (ev) => {
+      if (!panSession || ev.pointerId !== panSession.pointerId) return;
+      const dx = ev.clientX - panSession.startX;
+      const dy = ev.clientY - panSession.startY;
+      if (!panSession.dragging && Math.hypot(dx, dy) > 6) {
+        panSession.dragging = true;
+        dom.callflowViewportWrap.classList.add('is-panning');
+        if (typeof dom.callflowViewportWrap.setPointerCapture === 'function') {
+          try {
+            dom.callflowViewportWrap.setPointerCapture(ev.pointerId);
+          } catch (_) {
+            // ignore
+          }
+        }
+      }
+      if (!panSession.dragging) return;
+      state.callflowTransform.x = panSession.originX + dx;
+      state.callflowTransform.y = panSession.originY + dy;
+      applyCallFlowTransform();
+    });
+
+    const endPanSession = (ev) => {
+      if (!panSession || ev.pointerId !== panSession.pointerId) return;
+      const dx = ev.clientX - panSession.startX;
+      const dy = ev.clientY - panSession.startY;
+      if (panSession.dragging && Math.hypot(dx, dy) > 6) {
+        state.callflowSuppressClick = true;
+        window.setTimeout(() => {
+          state.callflowSuppressClick = false;
+        }, 0);
+      }
+      dom.callflowViewportWrap.classList.remove('is-panning');
+      if (typeof dom.callflowViewportWrap.releasePointerCapture === 'function') {
+        try {
+          dom.callflowViewportWrap.releasePointerCapture(ev.pointerId);
+        } catch (_) {
+          // ignore
+        }
+      }
+      panSession = null;
+    };
+
+    dom.callflowViewportWrap.addEventListener('pointerup', endPanSession);
+    dom.callflowViewportWrap.addEventListener('pointercancel', endPanSession);
+
+    dom.callflowViewportWrap.addEventListener('wheel', (ev) => {
+      if (!ev.ctrlKey && !ev.metaKey) return;
+      ev.preventDefault();
+      const rect = dom.callflowSvg.getBoundingClientRect();
+      const { w, h } = updateCallFlowSvgViewportBox();
+      const px = rect.width > 0 ? ((ev.clientX - rect.left) / rect.width) * w : w / 2;
+      const py = rect.height > 0 ? ((ev.clientY - rect.top) / rect.height) * h : h / 2;
+      const factor = ev.deltaY < 0 ? 1.12 : 1 / 1.12;
+      zoomCallFlowBy(factor, px, py);
+    }, { passive: false });
+
+    dom.callflowViewportWrap.addEventListener('keydown', (ev) => {
+      if (ev.key === '+' || ev.key === '=') {
+        ev.preventDefault();
+        zoomCallFlowBy(1.15);
+      } else if (ev.key === '-' || ev.key === '_') {
+        ev.preventDefault();
+        zoomCallFlowBy(1 / 1.15);
+      } else if (ev.key === '0') {
+        ev.preventDefault();
+        fitCallFlowView();
+      } else if (ev.target === dom.callflowViewportWrap) {
+        const step = 48;
+        if (ev.key === 'ArrowLeft') {
+          ev.preventDefault();
+          state.callflowTransform.x += step;
+          applyCallFlowTransform();
+        } else if (ev.key === 'ArrowRight') {
+          ev.preventDefault();
+          state.callflowTransform.x -= step;
+          applyCallFlowTransform();
+        } else if (ev.key === 'ArrowUp') {
+          ev.preventDefault();
+          state.callflowTransform.y += step;
+          applyCallFlowTransform();
+        } else if (ev.key === 'ArrowDown') {
+          ev.preventDefault();
+          state.callflowTransform.y -= step;
+          applyCallFlowTransform();
+        }
+      }
+    });
+  }
+
   if (dom.secViewDashboardBtn) {
     dom.secViewDashboardBtn.addEventListener('click', () => {
       state.blastReqSeq++;
@@ -2939,7 +4244,7 @@
       state.securityView = 'swimlane';
       state.hoveredNodeId = '';
       renderAll();
-      announce('Switched to Security Slice Swimlane.');
+      announce('Switched to Security Slice Explorer.');
     });
   }
 
@@ -3055,7 +4360,7 @@
       syncTrustControls();
       renderSidebar();
       renderSecurityDashboard();
-      renderSwimlane();
+      renderSliceCanvas();
       announce(state.groupByTrustTier ? 'Grouped slices by trust tier.' : 'Disabled trust-tier grouping.');
     });
   }
@@ -3121,7 +4426,7 @@
     renderHeaderAndKPIs();
     renderSidebar();
     renderSecurityDashboard();
-    renderSwimlane();
+    renderSliceCanvas();
   });
 
   if (dom.swimlaneStage) {
@@ -3148,7 +4453,7 @@
     state.selectedEdgeKey = '';
     state.hoveredNodeId = '';
     renderSecurityDashboard();
-    renderSwimlane();
+    renderSliceCanvas();
     renderInspector();
     announce('Closed inspector.');
   });
@@ -3160,7 +4465,7 @@
       state.selectedEdgeKey = '';
       state.hoveredNodeId = '';
       renderSecurityDashboard();
-      renderSwimlane();
+      renderSliceCanvas();
       renderInspector();
     }
   });
@@ -3178,13 +4483,28 @@
     await bootstrap();
   });
 
-  if (typeof ResizeObserver !== 'undefined' && dom.swimlaneStage) {
-    const ro = new ResizeObserver(() => {
-      if (state.edgeList.length > 0) {
-        drawEdgeOverlay();
-      }
-    });
-    ro.observe(dom.swimlaneStage);
+  if (typeof ResizeObserver !== 'undefined') {
+    if (dom.swimlaneStage) {
+      const ro = new ResizeObserver(() => {
+        if (state.canvasView === 'swimlane' && state.edgeList.length > 0) {
+          drawEdgeOverlay();
+        }
+      });
+      ro.observe(dom.swimlaneStage);
+    }
+    if (dom.callflowViewportWrap) {
+      const cfRo = new ResizeObserver(() => {
+        if (state.canvasView === 'callflow' && isSliceCanvasVisible() && state.callflowLayout && !state.callflowLayout.empty) {
+          if (!state.callflowTransform.hadLayoutBox && dom.callflowViewportWrap.clientWidth > 0) {
+            fitCallFlowView();
+          } else {
+            updateCallFlowSvgViewportBox();
+            applyCallFlowTransform();
+          }
+        }
+      });
+      cfRo.observe(dom.callflowViewportWrap);
+    }
   }
 
   bootstrap();

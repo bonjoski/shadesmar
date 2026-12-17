@@ -1605,6 +1605,438 @@ th[aria-sort="descending"] .sort-indicator::after {
   }
 }
 
+.slice-toolbar-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 0.65rem;
+}
+
+.canvas-view-tablist {
+  display: inline-flex;
+  align-items: stretch;
+  gap: 0.2rem;
+  padding: 0.2rem;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg-elevated);
+}
+
+.canvas-view-tab {
+  position: relative;
+  appearance: none;
+  flex: none;
+  min-block-size: 30px;
+  border: 0;
+  background: transparent;
+  color: var(--text-muted);
+  padding: 0.3rem 0.8rem;
+  border-radius: 6px;
+  font: inherit;
+  font-size: 0.8rem;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: color 0.15s ease, background-color 0.15s ease;
+}
+
+.canvas-view-tab:hover {
+  color: var(--text);
+  background: rgba(255, 255, 255, 0.05);
+}
+
+.canvas-view-tab[aria-selected="true"] {
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.canvas-view-tab[aria-selected="true"]::after {
+  content: "";
+  position: absolute;
+  inset: auto 0.45rem 0;
+  border-block-end: 3px solid var(--accent);
+}
+
+.callflow-stage {
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 0.85rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+}
+
+.callflow-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.65rem;
+}
+
+.callflow-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.callflow-hint {
+  font-size: 0.76rem;
+  color: var(--text-muted);
+}
+
+.callflow-zoom-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  padding: 0.2rem;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+}
+
+.callflow-ctrl-btn {
+  min-block-size: 28px;
+  min-inline-size: 32px;
+  padding: 0.2rem 0.55rem;
+  font-size: 0.78rem;
+}
+
+.callflow-zoom-readout {
+  min-inline-size: 46px;
+  text-align: center;
+  font-family: var(--mono);
+  font-size: 0.76rem;
+  color: var(--text-muted);
+}
+
+.callflow-viewport-wrap {
+  position: relative;
+  inline-size: 100%;
+  block-size: clamp(420px, 60dvh, 720px);
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background:
+    radial-gradient(circle at 1px 1px, rgba(148, 163, 184, 0.14) 1px, transparent 0) 0 0 / 22px 22px,
+    rgba(11, 15, 23, 0.85);
+  overflow: hidden;
+  cursor: grab;
+  user-select: none;
+  touch-action: none;
+}
+
+.callflow-viewport-wrap.is-panning {
+  cursor: grabbing;
+}
+
+.callflow-svg {
+  display: block;
+  inline-size: 100%;
+  block-size: 100%;
+}
+
+.dag-depth-band {
+  fill: rgba(17, 24, 39, 0.42);
+  stroke: rgba(38, 51, 74, 0.55);
+  stroke-width: 1;
+}
+
+.dag-depth-label {
+  fill: var(--text-muted);
+  font-family: var(--sans);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+}
+
+.dag-edge {
+  fill: none;
+  stroke: #94a3b8;
+  stroke-width: 2;
+  opacity: 0.86;
+  cursor: pointer;
+  transition: opacity 0.12s ease, stroke-width 0.12s ease;
+}
+
+.dag-edge.edge-intra,
+.dag-edge.edge-back {
+  stroke: #7dd3fc;
+  opacity: 0.9;
+}
+
+.dag-edge.edge-back {
+  stroke-dasharray: 5 3;
+}
+
+.dag-edge.edge-guarded {
+  stroke: var(--safe);
+  opacity: 0.92;
+}
+
+.dag-edge.edge-unguarded {
+  stroke: var(--danger);
+  stroke-width: 2.6;
+  stroke-dasharray: 6 4;
+  opacity: 0.98;
+}
+
+.dag-edge.edge-diff-added {
+  stroke: var(--added);
+  stroke-width: 2.5;
+}
+
+.dag-edge.edge-diff-modified {
+  stroke: var(--modified);
+  stroke-width: 2.5;
+}
+
+.dag-edge.edge-diff-removed {
+  stroke: var(--removed);
+  stroke-dasharray: 4 4;
+}
+
+.dag-edge.is-dimmed {
+  opacity: 0.12;
+  pointer-events: none;
+}
+
+.dag-edge.is-highlighted,
+.dag-edge.is-selected,
+.dag-edge:hover,
+.dag-edge:focus-visible {
+  stroke-width: 3.4;
+  opacity: 1;
+}
+
+.dag-edge:focus-visible {
+  outline: none;
+  stroke: var(--focus-ring);
+}
+
+.dag-edge-label {
+  cursor: pointer;
+  transition: opacity 0.12s ease;
+}
+
+.dag-edge-label-bg {
+  fill: var(--bg-elevated);
+  stroke: var(--border-strong);
+  stroke-width: 1;
+}
+
+.dag-edge-label-text {
+  fill: var(--text-muted);
+  font-family: var(--mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  pointer-events: none;
+}
+
+.dag-edge-label.is-guarded .dag-edge-label-bg {
+  stroke: rgba(52, 211, 153, 0.55);
+  fill: #0d1f1d;
+}
+
+.dag-edge-label.is-guarded .dag-edge-label-text {
+  fill: var(--safe);
+}
+
+.dag-edge-label.is-unguarded .dag-edge-label-bg {
+  stroke: rgba(248, 113, 113, 0.75);
+  fill: #251319;
+}
+
+.dag-edge-label.is-unguarded .dag-edge-label-text {
+  fill: var(--danger);
+}
+
+.dag-edge-label.is-intra .dag-edge-label-bg,
+.dag-edge-label.is-back .dag-edge-label-bg {
+  stroke: rgba(125, 211, 252, 0.55);
+}
+
+.dag-edge-label.is-intra .dag-edge-label-text,
+.dag-edge-label.is-back .dag-edge-label-text {
+  fill: #7dd3fc;
+}
+
+.dag-edge-label.is-dimmed {
+  opacity: 0.14;
+  pointer-events: none;
+}
+
+.dag-edge-label.is-highlighted .dag-edge-label-bg,
+.dag-edge-label.is-selected .dag-edge-label-bg,
+.dag-edge-label:hover .dag-edge-label-bg {
+  stroke: var(--accent);
+  stroke-width: 1.6;
+}
+
+.dag-edge-label.is-highlighted .dag-edge-label-text,
+.dag-edge-label.is-selected .dag-edge-label-text {
+  fill: var(--text);
+}
+
+.dag-edge-label:focus-visible {
+  outline: none;
+}
+
+.dag-edge-label:focus-visible .dag-edge-label-bg {
+  stroke: var(--focus-ring);
+  stroke-width: 2.2;
+}
+
+.dag-node {
+  cursor: pointer;
+  transition: opacity 0.12s ease;
+}
+
+.dag-node:focus-visible {
+  outline: none;
+}
+
+.dag-node-box {
+  fill: var(--bg-card);
+  stroke: var(--border);
+  stroke-width: 1.25;
+}
+
+.dag-node:hover .dag-node-box {
+  fill: var(--bg-card-hover);
+  stroke: var(--border-strong);
+}
+
+.dag-node.layer-surface .dag-node-accent { fill: var(--surface-color); }
+.dag-node.layer-middleware .dag-node-accent { fill: var(--middleware-color); }
+.dag-node.layer-domain .dag-node-accent { fill: var(--domain-color); }
+.dag-node.layer-sink .dag-node-accent { fill: var(--sink-color); }
+
+.dag-node.diff-added .dag-node-accent { fill: var(--added); }
+.dag-node.diff-modified .dag-node-accent { fill: var(--modified); }
+.dag-node.diff-removed .dag-node-accent { fill: var(--removed); }
+
+.dag-node.diff-removed {
+  opacity: 0.72;
+}
+
+.dag-node.is-unguarded-sink .dag-node-box {
+  stroke: var(--danger);
+  stroke-width: 1.6;
+}
+
+.dag-node.is-warn-node .dag-node-box {
+  stroke: var(--warn);
+  stroke-width: 1.5;
+}
+
+.dag-node.is-blast-target .dag-node-box {
+  stroke: var(--warn);
+  stroke-width: 2.2;
+}
+
+.dag-node.is-blast-origin .dag-node-box {
+  fill: #241720;
+  stroke: var(--danger);
+  stroke-width: 2;
+}
+
+.dag-node.is-path-active .dag-node-box,
+.dag-node.is-selected .dag-node-box {
+  stroke: var(--accent);
+  stroke-width: 2.4;
+}
+
+.dag-node:focus-visible .dag-node-box {
+  stroke: var(--focus-ring);
+  stroke-width: 2.6;
+}
+
+.dag-node.is-dimmed {
+  opacity: 0.24;
+}
+
+.dag-node-meta {
+  fill: var(--text-muted);
+  font-family: var(--sans);
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+}
+
+.dag-node-title {
+  fill: var(--text);
+  font-family: var(--sans);
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.dag-node-loc {
+  fill: var(--text-muted);
+  font-family: var(--mono);
+  font-size: 11px;
+}
+
+.dag-node-footer {
+  fill: var(--text-muted);
+  font-family: var(--mono);
+  font-size: 10.5px;
+}
+
+.dag-node-footer.is-safe {
+  fill: var(--safe);
+}
+
+.dag-node-footer.is-warn {
+  fill: var(--warn);
+}
+
+.dag-node-footer.is-danger {
+  fill: var(--danger);
+}
+
+.dag-status-bg.is-danger {
+  fill: rgba(248, 113, 113, 0.18);
+  stroke: rgba(248, 113, 113, 0.65);
+  stroke-width: 1;
+}
+
+.dag-status-text.is-danger {
+  fill: var(--danger);
+  font-family: var(--sans);
+  font-size: 9.5px;
+  font-weight: 700;
+}
+
+.dag-status-bg.is-warn {
+  fill: rgba(251, 191, 36, 0.16);
+  stroke: rgba(251, 191, 36, 0.65);
+  stroke-width: 1;
+}
+
+.dag-status-text.is-warn {
+  fill: var(--warn);
+  font-family: var(--sans);
+  font-size: 9.5px;
+  font-weight: 700;
+}
+
+.dag-status-bg.is-safe {
+  fill: rgba(52, 211, 153, 0.15);
+  stroke: rgba(52, 211, 153, 0.55);
+  stroke-width: 1;
+}
+
+.dag-status-text.is-safe {
+  fill: var(--safe);
+  font-family: var(--sans);
+  font-size: 9.5px;
+  font-weight: 700;
+}
+
 @media (max-width: 1120px) {
   .workspace {
     grid-template-columns: 240px minmax(0, 1fr);

@@ -1,18 +1,18 @@
 # shadesmar (`bonjoski/shadesmar`)
 
-> Zero-CGo local CLI and hardened `127.0.0.1:0` explorer mapping Go services (including outer `http.Server.Handler` middleware), `cobra`/`flag`/`switch os.Args` CLIs, and SDK/JSON-RPC `tools/call` MCP servers into 4-layer feature slices (`surface -> middleware -> domain -> sink`) tagged by trust boundary (`network_http`, `network_grpc`, `mcp_tool`, `local_cli`) (Apache-2.0, Go 1.27+).
+> Zero-CGo local CLI & hardened `127.0.0.1:0` explorer mapping Go services (including outer `http.Server.Handler` middleware), `cobra`/`flag`/`switch os.Args` CLIs, and SDK/JSON-RPC `tools/call` MCP servers into 4-layer feature slices (`surface -> middleware -> domain -> sink`) by trust boundary (`network_http`, `network_grpc`, `mcp_tool`, `local_cli`), with `Swimlane | Call Flow` DAG, Security Posture Dashboard, and Remediation playbooks (Apache-2.0, Go 1.27+).
 
 ## CLI Commands
-- `shadesmar serve [--repo <dir>] [--diff <ref>] [--mode <architecture|security|diff>] [--explain] [--explain-provider <auto|ollama|mcp>] [--ollama-model <name>]`: Launch the hardened `127.0.0.1:0` 3-mode explorer with trust-tier UI filtering/grouping.
-- `shadesmar diff [--repo <dir>] --base <ref> [--head <ref>] [--trust-tier <all|network|mcp|cli>] [--json] [--fail-on-unguarded]`: Headless trust-boundary diff against `<ref>` (`exit 10` on regression).
-- `shadesmar export [--repo <dir>] [--trust-tier <all|network|mcp|cli>] [--json] [--compact]`: Export canonical `ArchGraph` (`shadesmar.graph.v1`) JSON with `cgo_degraded` / `no_go_packages` warnings.
-- `shadesmar explain [--repo <dir>] --node <id> [--provider <auto|ollama|mcp>] [--prepare] [--bundle <file>] [--submit <file|->] [--json]`: Loopback Ollama or zero-key `<untrusted_artifact>`-fenced MCP explanation.
-- `shadesmar doctor [--json]`: Verify Go toolchain, git safety, and loopback `OLLAMA_HOST` pinning.
-- `shadesmar version` | `shadesmar <subcmd> -h|--help`: Print version or subcommand usage (`exit 0`).
+- `shadesmar serve [--repo <dir>] [--diff <ref>] [--mode <architecture|security|diff>] [--explain] [--explain-provider <auto|ollama|mcp>] [--ollama-model <name>]`: Launch `127.0.0.1:0` explorer (`Swimlane | Call Flow` DAG, Posture Matrix & Findings, Blast Radius).
+- `shadesmar diff [--repo <dir>] --base <ref> [--head <ref>] [--trust-tier <all|network|mcp|cli>] [--json] [--fail-on-unguarded]`: Headless trust-boundary diff (`exit 10` on regression).
+- `shadesmar export [--repo <dir>] [--trust-tier <all|network|mcp|cli>] [--json] [--compact]`: Export `ArchGraph` (`shadesmar.graph.v1`) JSON (`cgo_degraded` / `no_go_packages`).
+- `shadesmar explain [--repo <dir>] --node <id> [--provider <auto|ollama|mcp>] [--prepare] [--bundle <file>] [--submit <file|->] [--json]`: Loopback Ollama or `<untrusted_artifact>`-fenced MCP explanation.
+- `shadesmar doctor [--json]`: Verify Go, git safety, and loopback `OLLAMA_HOST`.
+- `shadesmar version` | `shadesmar <subcmd> -h|--help`: Print version or usage (`exit 0`).
 
 ## Docs & Config
-- [README.md](README.md): Quickstart, 4-layer architecture, 6 sink classes (`sql`, `exec`, `fs`, `ssrf`, `tls`, `secret`), `open_root`/`tls_strict`, and invariants.
-- [docs/use-cases/01-interactive-feature-and-security-explorer.md](docs/use-cases/01-interactive-feature-and-security-explorer.md): 3-mode UI, trust-tier triage, Reverse Blast Radius, and `.shadesmar.yaml`.
-- [docs/use-cases/02-pr-diff-and-trust-boundary-review.md](docs/use-cases/02-pr-diff-and-trust-boundary-review.md): Hardened PR diff & `--trust-tier` / `--fail-on-unguarded` gating.
-- [docs/use-cases/03-coppermind-and-dustbringer-export.md](docs/use-cases/03-coppermind-and-dustbringer-export.md): Piping `shadesmar export --json` into `coppermind` and `dustbringer`.
-- `.coppermind.yaml`: Hierarchical scope `bonjoski/shadesmar`.
+- [README.md](README.md): Quickstart, 4 layers, 6 sinks (`sql`, `exec`, `fs`, `ssrf`, `tls`, `secret`), `open_root`/`tls_strict`, v0.3 UI views.
+- [docs/use-cases/01-interactive-feature-and-security-explorer.md](docs/use-cases/01-interactive-feature-and-security-explorer.md): 3 modes, Posture Dashboard, `Swimlane | Call Flow` DAG, Blast Radius, `.shadesmar.yaml`.
+- [docs/use-cases/02-pr-diff-and-trust-boundary-review.md](docs/use-cases/02-pr-diff-and-trust-boundary-review.md): Hardened PR diff & `--trust-tier` / `--fail-on-unguarded`.
+- [docs/use-cases/03-coppermind-and-dustbringer-export.md](docs/use-cases/03-coppermind-and-dustbringer-export.md): Piping `shadesmar export --json` to `coppermind` & `dustbringer`.
+- `.coppermind.yaml`: Scope `bonjoski/shadesmar`.

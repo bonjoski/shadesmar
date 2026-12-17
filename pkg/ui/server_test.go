@@ -1007,3 +1007,150 @@ func TestServerUIUnit02SecurityPostureDashboardAndMatrix(t *testing.T) {
 		t.Fatalf("expected 0 entrypoints/slices for orphan sink, got %#v", orphanBR)
 	}
 }
+
+func TestServerUIUnit03CallFlowDAGAndCanvasSwitcher(t *testing.T) {
+	indexBytes, err := fs.ReadFile(staticFiles, "static/index.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	indexBody := string(indexBytes)
+	for _, tok := range []string{
+		`id="canvas-view-tablist"`,
+		`id="view-tab-swimlane"`,
+		`id="view-tab-callflow"`,
+		`data-canvas-view="swimlane"`,
+		`data-canvas-view="callflow"`,
+		`id="callflow-stage"`,
+		`id="callflow-depth-badge"`,
+		`id="callflow-cycle-badge"`,
+		`id="callflow-zoom-out"`,
+		`id="callflow-zoom-readout"`,
+		`id="callflow-zoom-in"`,
+		`id="callflow-zoom-fit"`,
+		`id="callflow-zoom-reset"`,
+		`id="callflow-viewport-wrap"`,
+		`id="callflow-svg"`,
+	} {
+		if !strings.Contains(indexBody, tok) {
+			t.Fatalf("index.html missing UNIT-03 token %q", tok)
+		}
+	}
+	if strings.Contains(strings.ToLower(indexBody), " style=") {
+		t.Fatalf("index.html must not contain inline style= attributes under strict style-src 'self' CSP")
+	}
+
+	cssBytes, err := fs.ReadFile(staticFiles, "static/styles.css")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cssBody := string(cssBytes)
+	for _, tok := range []string{
+		".canvas-view-tablist",
+		".canvas-view-tab",
+		".callflow-stage",
+		".callflow-toolbar",
+		".callflow-viewport-wrap",
+		".callflow-svg",
+		".dag-depth-band",
+		".dag-node",
+		".dag-edge",
+		".dag-edge-label",
+	} {
+		if !strings.Contains(cssBody, tok) {
+			t.Fatalf("styles.css missing UNIT-03 selector %q", tok)
+		}
+	}
+
+	jsBytes, err := fs.ReadFile(staticFiles, "static/app.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	jsBody := string(jsBytes)
+	for _, tok := range []string{
+		"canvasView",
+		"setCanvasView",
+		"computeCallFlowLayout",
+		"renderCallFlowDAG",
+		"buildDagNodeElement",
+		"fitCallFlowView",
+		"resetCallFlowView",
+		"zoomCallFlowBy",
+		"applyCallFlowTransform",
+		"collectSliceDisplayGraph",
+		"MAX_SLICE_NODES",
+		"MAX_SLICE_EDGES",
+		"visited",
+		"dag-edge-label",
+		"reads_writes",
+	} {
+		if !strings.Contains(jsBody, tok) {
+			t.Fatalf("app.js missing UNIT-03 token %q", tok)
+		}
+	}
+	for _, styleSink := range []string{".style.", "cssText", `setAttribute('style'`, `setAttribute("style"`} {
+		if strings.Contains(jsBody, styleSink) {
+			t.Fatalf("app.js contains inline style sink %q forbidden under strict style-src 'self'", styleSink)
+		}
+	}
+
+	// Build a multi-depth slice with adjacent, skip-layer, intra-depth, cyclic back-edges,
+	// and an XSS payload in node name to verify live serving + CSP + API endpoints.
+	g := &graph.ArchGraph{
+		RepoName: "callflow-demo",
+		Nodes: []graph.Node{
+			{ID: "surface:http:POST /run", Layer: graph.LayerSurface, Kind: "http_route", Name: "POST /run <svg/onload=alert(1)>", File: "api.go", StartLine: 10},
+			{ID: "middleware:Auth", Layer: graph.LayerMiddleware, Kind: "middleware", Name: "RequireAuth", Controls: []string{"auth_jwt"}},
+			{ID: "domain:workerA", Layer: graph.LayerDomain, Kind: "func", Name: "workerA", File: "worker.go", StartLine: 20},
+			{ID: "domain:workerB", Layer: graph.LayerDomain, Kind: "func", Name: "workerB", File: "worker.go", StartLine: 45},
+			{ID: "sink:exec:cmd", Layer: graph.LayerSink, Kind: "sink", SinkClass: graph.SinkExec, Name: "os/exec.Command", File: "exec.go", StartLine: 60, Metadata: map[string]string{"missing_context": "true"}},
+			{ID: "sink:sql:audit", Layer: graph.LayerSink, Kind: "sink", SinkClass: graph.SinkSQL, Name: "db.Exec", File: "audit.go", StartLine: 18},
+		},
+		Edges: []graph.Edge{
+			{From: "surface:http:POST /run", To: "middleware:Auth", Kind: graph.EdgeRoutesTo, Controls: []string{"auth_jwt"}},
+			{From: "middleware:Auth", To: "domain:workerA", Kind: graph.EdgeGuards, Controls: []string{"auth_jwt"}},
+			{From: "domain:workerA", To: "domain:workerB", Kind: graph.EdgeCalls},
+			{From: "domain:workerB", To: "domain:workerA", Kind: graph.EdgeCalls},
+			{From: "domain:workerB", To: "sink:exec:cmd", Kind: graph.EdgeReadsWrites},
+			{From: "surface:http:POST /run", To: "sink:sql:audit", Kind: graph.EdgeReadsWrites},
+		},
+	}
+
+	srv, err := NewServer(Config{Graph: g, InitialMode: "architecture"})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	defer func() { _ = srv.Close() }()
+
+	for _, asset := range []string{"/", "/styles.css", "/app.js"} {
+		req := httptest.NewRequest(http.MethodGet, "http://"+srv.Addr()+asset, nil)
+		req.Host = srv.Addr()
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s = %d, want 200", asset, rec.Code)
+		}
+		csp := rec.Header().Get("Content-Security-Policy")
+		if !strings.Contains(csp, "script-src 'self'") || !strings.Contains(csp, "style-src 'self'") {
+			t.Fatalf("GET %s CSP missing strict script/style self: %q", asset, csp)
+		}
+	}
+
+	sliceReq := httptest.NewRequest(http.MethodGet, "http://"+srv.Addr()+"/api/slice?id=surface:http:POST+%2Frun", nil)
+	sliceReq.Host = srv.Addr()
+	sliceReq.Header.Set("X-Shadesmar-Token", srv.Token())
+	sliceRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(sliceRec, sliceReq)
+	if sliceRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/slice = %d, body=%s", sliceRec.Code, sliceRec.Body.String())
+	}
+	if strings.Contains(sliceRec.Body.String(), "<svg") {
+		t.Fatalf("expected HTML-escaped JSON response for XSS node name, got raw <svg")
+	}
+	var sl graph.FeatureSlice
+	if err := json.Unmarshal(sliceRec.Body.Bytes(), &sl); err != nil {
+		t.Fatal(err)
+	}
+	if len(sl.Nodes) != 6 || len(sl.Edges) != 6 {
+		t.Fatalf("unexpected slice shape: nodes=%d edges=%d", len(sl.Nodes), len(sl.Edges))
+	}
+}

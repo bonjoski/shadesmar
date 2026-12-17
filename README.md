@@ -36,10 +36,10 @@ flowchart LR
 | **`3. domain`** | Intra-repo functions/methods traced along call paths with stdlib formatting/logging noise pruned to keep slices focused (10–30 nodes). |
 | **`4. sink`** | All 6 privileged sink classes: **`sql`** (`database/sql`, `pgx`, `gorm`, `redis`), **`exec`** (`os/exec` with `missing_context` flag on `Command`, `syscall.Exec`), **`fs`** (`os.*`, confinement-tagged `*os.Root`), **`ssrf`** (receiver-aware `net/http` excluding header/query getters, `net.Dial` with `missing_timeout`/`missing_context`), **`tls`** (`crypto/tls`, stripping `tls_strict` when `InsecureSkipVerify: true`), and **`secret`** (`os.Getenv`/`LookupEnv`). |
 
-Switch instantaneously between **three equal top-bar UI modes** in `shadesmar serve`:
-- **Architecture:** Explore clean feature slices from entrypoint to sink.
-- **Security & Trust Boundaries:** Filter and group slices by trust tier (`All Tiers | Network | MCP | CLI`), sort unguarded `network_http`/`network_grpc`/`mcp_tool` exposures above `local_cli`, highlight unguarded `Untrusted → Sink` paths in red dashed edges, surface `missing_context`/`missing_timeout`/`insecure_skip_verify` badges, and click any sink for **Reverse Blast Radius**.
-- **PR Diff (`--diff main`):** Overlay added, modified, and removed nodes/edges alongside `new_unguarded_path`, `removed_control`, and `weakened_tls` trust findings.
+Switch instantaneously between **three equal top-bar UI modes** and two slice canvas views (`Swimlane | Call Flow`) in `shadesmar serve`:
+- **Architecture:** Explore clean feature slices from entrypoint to sink in either the **4-layer Swimlane** (foreground SVG edges, right-gutter intra-lane routing, full-path causal hover/click highlighting) or the left-to-right topological **Call-Flow DAG** (laid out by BFS depth `0, 1, 2, ...` with `calls` / `guards` / `reads_writes` / `routes_to` edge labels, zoom/pan controls, and zero card-over-line occlusion).
+- **Security & Trust Boundaries:** Opens on a repo-wide **Security Posture Dashboard** combining an interactive **Surface × Sink Risk Matrix** (trust-tier grouped, Sink Classes or Individual Sinks) and a filterable/sortable **All-Issues Security Findings** table (`unguarded_path`, `insecure_skip_verify`, `weak_tls`, `missing_timeout`, `missing_context`, and orphan sinks). Click any cell, row, or top KPI (`Unguarded Sinks`, `Security Findings`) to jump straight into the slice (`Swimlane` or `Call Flow`), trace **Reverse Blast Radius**, and review built-in **Remediation & Context** playbooks in the Node/Edge Inspector.
+- **PR Diff (`--diff main`):** Overlay added, modified, and removed nodes/edges alongside `new_unguarded_path`, `removed_control`, and `weakened_tls` trust findings across both Swimlane and Call-Flow DAG views.
 
 ## Install
 
@@ -107,7 +107,7 @@ Parsed strictly from repository root inside `os.OpenRoot` (`<= 256 KiB`, `KnownF
 | **$N=8$ Concurrency** | Read-only repo analysis and `127.0.0.1:0` ephemeral ports allow concurrent worktrees without lock or port collisions. |
 | **Path & Graph Bounds** | `os.OpenRoot` confinement, symlink refusal, `2 MiB` max file size, `256 KiB` config cap, `2,000` nodes / `5,000` edges per slice (`20,000` / `50,000` total). |
 | **Untrusted Repo Safety** | `GOPACKAGESDRIVER=off`, `CGO_ENABLED=0`, `GOTOOLCHAIN=local`, zero `go generate`/`go test` execution, bounded AST-only `cgo_degraded:<pkg>` fallback for CGo packages (plus `no_go_packages` diagnostics on non-Go repos), and `git -c core.fsmonitor=false -c core.hooksPath=/dev/null -c protocol.ext.allow=never` + driver neutralization. |
-| **Hardened Local Web UI** | Binds `127.0.0.1:0`, 256-bit CSPRNG token on `/api/*`, strict `Host`/`Origin`/`Sec-Fetch-Site` DNS-rebinding guard, strict CSP (`script-src 'self'`), and `textContent`-only DOM rendering. |
+| **Hardened Local Web UI** | Binds `127.0.0.1:0`, 256-bit CSPRNG token on `/api/*`, strict `Host`/`Origin`/`Sec-Fetch-Site` DNS-rebinding guard, strict CSP (`script-src 'self'; style-src 'self'`), and `textContent` / SVG DOM rendering (zero `innerHTML`, zero inline styles). |
 | **Loopback-Pinned `--explain`** | Rejects non-loopback `OLLAMA_HOST` (`exit 10`), disables proxies/redirects, fences untrusted data in `<untrusted_artifact>`, and issues single-use HMAC tickets. |
 
 ## License
