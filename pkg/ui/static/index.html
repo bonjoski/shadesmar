@@ -116,7 +116,136 @@
         <button type="button" id="clear-blast-btn" class="btn-secondary" hidden>Clear Blast Radius</button>
       </section>
 
-      <section class="slice-toolbar">
+      <div id="security-subview-bar" class="security-subview-bar" hidden>
+        <div class="security-subview-group" role="group" aria-label="Security workspace view">
+          <button type="button" id="sec-view-dashboard-btn" class="tier-btn" data-sec-view="dashboard" aria-pressed="true">Posture Dashboard</button>
+          <button type="button" id="sec-view-swimlane-btn" class="tier-btn" data-sec-view="swimlane" aria-pressed="false">Slice Swimlane</button>
+        </div>
+        <div id="sec-posture-pills" class="badge-row"></div>
+      </div>
+
+      <section id="security-dashboard" class="security-dashboard" aria-label="Repository Security Posture Dashboard" hidden>
+        <section id="sec-matrix-panel" class="dashboard-panel" aria-labelledby="sec-matrix-title">
+          <div class="dashboard-panel-header">
+            <div>
+              <h2 id="sec-matrix-title">Surface &times; Sink Risk Matrix</h2>
+              <p class="panel-subtitle">Entrypoints grouped by trust tier against reachable sinks. Click any colored cell to trace its causal path and open the Inspector.</p>
+            </div>
+            <div class="matrix-controls">
+              <div class="trust-tier-group" role="group" aria-label="Matrix column grouping">
+                <button type="button" id="matrix-mode-classes" class="tier-btn" data-matrix-mode="classes" aria-pressed="true">Sink Classes</button>
+                <button type="button" id="matrix-mode-sinks" class="tier-btn" data-matrix-mode="sinks" aria-pressed="false">Individual Sinks</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="matrix-legend" aria-label="Risk matrix color legend">
+            <span class="legend-item"><span class="matrix-swatch matrix-swatch-unguarded" aria-hidden="true"></span>Unguarded Path (Red)</span>
+            <span class="legend-item"><span class="matrix-swatch matrix-swatch-warn" aria-hidden="true"></span>Metadata Risk (Amber)</span>
+            <span class="legend-item"><span class="matrix-swatch matrix-swatch-guarded" aria-hidden="true"></span>Guarded (Green)</span>
+            <span class="legend-item"><span class="matrix-swatch matrix-swatch-blank" aria-hidden="true"></span>Unreachable (Blank)</span>
+            <button type="button" id="matrix-orphan-pill" class="pill pill-muted matrix-orphan-btn" hidden></button>
+          </div>
+
+          <div id="sec-matrix-wrap" class="table-wrapper matrix-wrapper" tabindex="0" role="region" aria-labelledby="sec-matrix-title">
+            <table id="sec-matrix-table" class="matrix-table">
+              <caption class="visually-hidden">Surface by sink risk matrix grouped by trust tier</caption>
+              <thead id="sec-matrix-head"></thead>
+              <tbody id="sec-matrix-body"></tbody>
+            </table>
+          </div>
+          <p id="sec-matrix-note" class="panel-subtitle" hidden></p>
+          <p id="sec-matrix-empty" class="panel-empty" hidden></p>
+        </section>
+
+        <section id="sec-findings-panel" class="dashboard-panel" aria-labelledby="sec-findings-title">
+          <div class="dashboard-panel-header">
+            <div>
+              <div class="panel-title-row">
+                <h2 id="sec-findings-title">All-Issues Security Findings</h2>
+                <span id="sec-findings-count-badge" class="pill pill-muted">0</span>
+              </div>
+              <p class="panel-subtitle">Aggregated unguarded paths, TLS/timeout/context metadata risks, and orphan sinks across the graph. Click a row to jump to its slice and Remediation playbooks.</p>
+            </div>
+          </div>
+
+          <div class="findings-toolbar" role="group" aria-label="Filter security findings">
+            <div class="filter-field">
+              <label for="sec-filter-severity">Severity</label>
+              <select id="sec-filter-severity">
+                <option value="all">All Severities</option>
+                <option value="HIGH">HIGH (Unguarded / TLS)</option>
+                <option value="MEDIUM">MEDIUM (Timeout / Context)</option>
+                <option value="INFO">INFO (Orphan Sink)</option>
+              </select>
+            </div>
+            <div class="filter-field">
+              <label for="sec-filter-tier">Trust Tier</label>
+              <select id="sec-filter-tier">
+                <option value="all">All Trust Tiers</option>
+                <option value="network">Network (HTTP / gRPC)</option>
+                <option value="network_http">Network HTTP</option>
+                <option value="network_grpc">Network gRPC</option>
+                <option value="mcp_tool">MCP Tool</option>
+                <option value="local_cli">Local CLI</option>
+                <option value="orphan">Orphan (0 Entrypoints)</option>
+              </select>
+            </div>
+            <div class="filter-field">
+              <label for="sec-filter-sink-class">Sink Class</label>
+              <select id="sec-filter-sink-class">
+                <option value="all">All Sink Classes</option>
+                <option value="exec">exec</option>
+                <option value="sql">sql</option>
+                <option value="ssrf">ssrf</option>
+                <option value="fs">fs</option>
+                <option value="tls">tls</option>
+                <option value="secret">secret</option>
+                <option value="none">Other / Non-Sink</option>
+              </select>
+            </div>
+            <div class="filter-field filter-field-grow">
+              <label for="sec-filter-query">Search Findings</label>
+              <input id="sec-filter-query" type="search" placeholder="Search route, node, file, control, flag..." autocomplete="off">
+            </div>
+            <button type="button" id="sec-filter-reset" class="btn-secondary" hidden>Reset Filters</button>
+          </div>
+
+          <div id="sec-findings-wrap" class="table-wrapper findings-wrapper" tabindex="0" role="region" aria-labelledby="sec-findings-title">
+            <table id="sec-findings-table" class="findings-table">
+              <caption class="visually-hidden">All repository security findings</caption>
+              <thead>
+                <tr>
+                  <th scope="col" data-sort-col="severity" data-type="number" aria-sort="ascending">
+                    <button type="button" class="sort-btn" aria-description="Sortable"><span>Severity</span><span class="sort-indicator" aria-hidden="true"></span></button>
+                  </th>
+                  <th scope="col" data-sort-col="issue" data-type="text">
+                    <button type="button" class="sort-btn" aria-description="Sortable"><span>Issue</span><span class="sort-indicator" aria-hidden="true"></span></button>
+                  </th>
+                  <th scope="col" data-sort-col="trust" data-type="text">
+                    <button type="button" class="sort-btn" aria-description="Sortable"><span>Entrypoint &amp; Trust</span><span class="sort-indicator" aria-hidden="true"></span></button>
+                  </th>
+                  <th scope="col" data-sort-col="sink_class" data-type="text">
+                    <button type="button" class="sort-btn" aria-description="Sortable"><span>Sink Class</span><span class="sort-indicator" aria-hidden="true"></span></button>
+                  </th>
+                  <th scope="col" data-sort-col="target" data-type="text">
+                    <button type="button" class="sort-btn" aria-description="Sortable"><span>Target Node &amp; Location</span><span class="sort-indicator" aria-hidden="true"></span></button>
+                  </th>
+                  <th scope="col">Controls &amp; Inspect</th>
+                </tr>
+              </thead>
+              <tbody id="sec-findings-body"></tbody>
+            </table>
+          </div>
+          <p id="sec-findings-empty" class="panel-empty" hidden></p>
+          <div id="sec-findings-footer" class="findings-footer" hidden>
+            <span id="sec-findings-limit-note" class="panel-subtitle"></span>
+            <button type="button" id="sec-findings-show-all" class="btn-secondary">Show All Findings</button>
+          </div>
+        </section>
+      </section>
+
+      <section id="slice-toolbar" class="slice-toolbar">
         <div class="slice-heading">
           <h2 id="active-slice-title">Select a Feature Slice</h2>
           <p id="active-slice-subtitle" class="slice-subtitle"></p>
@@ -124,7 +253,7 @@
         <div id="active-slice-badges" class="badge-row"></div>
       </section>
 
-      <div class="edge-legend" aria-label="Edge connectivity legend">
+      <div id="edge-legend" class="edge-legend" aria-label="Edge connectivity legend">
         <span class="legend-item"><span class="legend-swatch swatch-guarded" aria-hidden="true"></span>Guarded Edge</span>
         <span class="legend-item"><span class="legend-swatch swatch-unguarded" aria-hidden="true"></span>Unguarded Path</span>
         <span class="legend-item"><span class="legend-swatch swatch-intra" aria-hidden="true"></span>Intra-Layer Call</span>

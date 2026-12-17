@@ -10,14 +10,28 @@
     graph: null,
     delta: null,
     mode: 'architecture',
+    securityView: 'dashboard',
+    matrixMode: 'classes',
     trustTier: 'all',
     groupByTrustTier: true,
     activeSliceId: '',
     filter: '',
+    secFilters: {
+      severity: 'all',
+      tier: 'all',
+      sinkClass: 'all',
+      query: '',
+    },
+    secSort: {
+      col: 'severity',
+      dir: 'ascending',
+    },
+    secShowAllRows: false,
     selectedNodeId: '',
     selectedEdgeKey: '',
     hoveredNodeId: '',
     rafEdgePending: false,
+    blastReqSeq: 0,
     blastRadius: null,
     explanations: new Map(),
     nodeCardMap: new Map(),
@@ -28,7 +42,7 @@
   const dom = {
     repoMeta: document.getElementById('repo-meta'),
     tabs: Array.from(document.querySelectorAll('.mode-tab')),
-    tierBtns: Array.from(document.querySelectorAll('.tier-btn')),
+    tierBtns: Array.from(document.querySelectorAll('.tier-btn[data-tier]')),
     groupTrustBtn: document.getElementById('group-trust-btn'),
     filterInput: document.getElementById('filter-input'),
     tokenGate: document.getElementById('token-gate'),
@@ -56,6 +70,34 @@
     modeBannerTitle: document.getElementById('mode-banner-title'),
     modeBannerDetail: document.getElementById('mode-banner-detail'),
     clearBlastBtn: document.getElementById('clear-blast-btn'),
+    securitySubviewBar: document.getElementById('security-subview-bar'),
+    secViewDashboardBtn: document.getElementById('sec-view-dashboard-btn'),
+    secViewSwimlaneBtn: document.getElementById('sec-view-swimlane-btn'),
+    secPosturePills: document.getElementById('sec-posture-pills'),
+    securityDashboard: document.getElementById('security-dashboard'),
+    matrixModeClassesBtn: document.getElementById('matrix-mode-classes'),
+    matrixModeSinksBtn: document.getElementById('matrix-mode-sinks'),
+    matrixOrphanPill: document.getElementById('matrix-orphan-pill'),
+    secMatrixWrap: document.getElementById('sec-matrix-wrap'),
+    secMatrixHead: document.getElementById('sec-matrix-head'),
+    secMatrixBody: document.getElementById('sec-matrix-body'),
+    secMatrixNote: document.getElementById('sec-matrix-note'),
+    secMatrixEmpty: document.getElementById('sec-matrix-empty'),
+    secFindingsCountBadge: document.getElementById('sec-findings-count-badge'),
+    secFilterSeverity: document.getElementById('sec-filter-severity'),
+    secFilterTier: document.getElementById('sec-filter-tier'),
+    secFilterSinkClass: document.getElementById('sec-filter-sink-class'),
+    secFilterQuery: document.getElementById('sec-filter-query'),
+    secFilterReset: document.getElementById('sec-filter-reset'),
+    secFindingsWrap: document.getElementById('sec-findings-wrap'),
+    secFindingsTable: document.getElementById('sec-findings-table'),
+    secFindingsBody: document.getElementById('sec-findings-body'),
+    secFindingsEmpty: document.getElementById('sec-findings-empty'),
+    secFindingsFooter: document.getElementById('sec-findings-footer'),
+    secFindingsLimitNote: document.getElementById('sec-findings-limit-note'),
+    secFindingsShowAll: document.getElementById('sec-findings-show-all'),
+    sliceToolbar: document.getElementById('slice-toolbar'),
+    edgeLegend: document.getElementById('edge-legend'),
     activeSliceTitle: document.getElementById('active-slice-title'),
     activeSliceSubtitle: document.getElementById('active-slice-subtitle'),
     activeSliceBadges: document.getElementById('active-slice-badges'),
@@ -238,6 +280,7 @@
       state.graph = graph;
       state.delta = delta;
       state.mode = meta.initial_mode || 'architecture';
+      state.securityView = state.mode === 'security' ? 'dashboard' : 'swimlane';
 
       const slices = orderedSlices();
       state.activeSliceId = slices.length > 0 ? slices[0].feature_id : '';
@@ -501,7 +544,11 @@
 
   function setMode(nextMode, moveFocus) {
     if (!['architecture', 'security', 'diff'].includes(nextMode)) return;
+    state.blastReqSeq++;
     state.mode = nextMode;
+    if (nextMode === 'security') {
+      state.securityView = 'dashboard';
+    }
     state.hoveredNodeId = '';
     syncModeTabs(Boolean(moveFocus));
     renderAll();
@@ -512,6 +559,7 @@
     renderHeaderAndKPIs();
     renderSidebar();
     renderModeBanner();
+    renderSecurityDashboard();
     renderSwimlane();
     renderDiffPanel();
     renderInspector();
@@ -670,8 +718,10 @@
         state.activeSliceId = sl.feature_id;
         state.selectedEdgeKey = '';
         state.hoveredNodeId = '';
-        renderSidebar();
-        renderSwimlane();
+        if (state.mode === 'security' && state.securityView === 'dashboard') {
+          state.securityView = 'swimlane';
+        }
+        renderAll();
         announce('Selected feature slice ' + ((sl.entrypoint && sl.entrypoint.name) || sl.feature_id));
       });
       li.appendChild(btn);
@@ -811,9 +861,16 @@
     dom.clearBlastBtn.hidden = true;
     if (state.mode === 'security') {
       dom.modeBanner.hidden = false;
-      dom.modeBanner.classList.add((state.meta && state.meta.unguarded_sink_count > 0) ? 'is-danger' : 'is-info');
-      dom.modeBannerTitle.textContent = 'Security & Trust-Boundary Lens Active';
-      dom.modeBannerDetail.textContent = 'Red dashed edges show unguarded untrusted-to-sink paths. Click any node or sink to inspect its Reverse Blast Radius.';
+      const hasHighRisk = (state.meta && state.meta.unguarded_sink_count > 0) ||
+        collectAllSecurityFindings().some((f) => f.severity === 'HIGH');
+      dom.modeBanner.classList.add(hasHighRisk ? 'is-danger' : 'is-info');
+      if (state.securityView === 'dashboard') {
+        dom.modeBannerTitle.textContent = 'Repo-Wide Security Posture Dashboard';
+        dom.modeBannerDetail.textContent = 'Review the Surface x Sink Risk Matrix and All-Issues Findings below. Click any cell or row to jump to its causal slice and Remediation playbooks.';
+      } else {
+        dom.modeBannerTitle.textContent = 'Security & Trust-Boundary Swimlane';
+        dom.modeBannerDetail.textContent = 'Red dashed edges show unguarded untrusted-to-sink paths. Click any node to trace its Reverse Blast Radius, or switch back to Posture Dashboard.';
+      }
       return;
     }
 
@@ -1152,6 +1209,7 @@
   function drawEdgeOverlay() {
     const svg = dom.edgeLayer;
     const stage = dom.swimlaneStage;
+    if (!stage || stage.hidden) return;
     const sl = currentSlice();
     const stageRect = stage.getBoundingClientRect();
     let width = Math.max(stage.scrollWidth, stage.clientWidth);
@@ -1308,8 +1366,10 @@
   }
 
   async function triggerBlastRadius(nodeId, jumpToFirstAffected) {
+    const reqSeq = ++state.blastReqSeq;
     try {
       const br = await apiGet('/api/blast-radius?id=' + encodeURIComponent(nodeId));
+      if (reqSeq !== state.blastReqSeq) return false;
       state.blastRadius = br;
       state.selectedNodeId = br.target.id;
       state.selectedEdgeKey = '';
@@ -1317,10 +1377,17 @@
       if (jumpToFirstAffected && Array.isArray(br.affected_slices) && br.affected_slices.length > 0) {
         const preferred = (br.unguarded_entrypoints && br.unguarded_entrypoints[0]) || br.affected_slices[0];
         state.activeSliceId = preferred;
+        if (state.mode === 'security') {
+          state.securityView = 'swimlane';
+        }
       }
       renderAll();
+      return true;
     } catch (err) {
+      if (reqSeq !== state.blastReqSeq) return false;
       announce('Blast radius lookup failed: ' + err.message);
+      renderAll();
+      return true;
     }
   }
 
@@ -1762,8 +1829,10 @@
         btn.type = 'button';
         btn.addEventListener('click', () => {
           state.activeSliceId = epId;
-          renderSidebar();
-          renderSwimlane();
+          if (state.mode === 'security') {
+            state.securityView = 'swimlane';
+          }
+          renderAll();
         });
         callerList.appendChild(btn);
       }
@@ -1915,6 +1984,927 @@
     return expSec;
   }
 
+  const CANONICAL_SINK_CLASSES = ['exec', 'sql', 'ssrf', 'fs', 'tls', 'secret'];
+  const MAX_FINDING_ROWS = 500;
+  const MAX_MATRIX_SINK_COLS = 48;
+  const findingsCollator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
+
+  const METADATA_FLAG_INFO = {
+    insecure_skip_verify: {
+      severity: 'HIGH',
+      severityRank: 0,
+      detail: 'TLS certificate and hostname verification disabled (InsecureSkipVerify: true)',
+    },
+    weak_tls: {
+      severity: 'HIGH',
+      severityRank: 0,
+      detail: 'Weak TLS protocol version permitted (below TLS 1.2)',
+    },
+    missing_timeout: {
+      severity: 'MEDIUM',
+      severityRank: 1,
+      detail: 'Network dial or client call lacks an explicit timeout/deadline',
+    },
+    missing_context: {
+      severity: 'MEDIUM',
+      severityRank: 1,
+      detail: 'Subprocess or dial call lacks context cancellation',
+    },
+  };
+
+  function trustBoundaryMatchesFilter(tb, filterVal) {
+    if (!filterVal || filterVal === 'all') return true;
+    if (filterVal === 'network') return tb === 'network_http' || tb === 'network_grpc';
+    if (filterVal === 'mcp') return tb === 'mcp_tool';
+    if (filterVal === 'cli') return tb === 'local_cli';
+    return tb === filterVal;
+  }
+
+  function mapTopTierToSecFilter(tier) {
+    if (tier === 'network') return 'network';
+    if (tier === 'mcp') return 'mcp_tool';
+    if (tier === 'cli') return 'local_cli';
+    return 'all';
+  }
+
+  function mapSecFilterToTopTier(secTier) {
+    if (secTier === 'network' || secTier === 'network_http' || secTier === 'network_grpc') return 'network';
+    if (secTier === 'mcp_tool') return 'mcp';
+    if (secTier === 'local_cli') return 'cli';
+    return 'all';
+  }
+
+  function syncSecurityFilterControls() {
+    if (dom.secFilterSeverity) dom.secFilterSeverity.value = state.secFilters.severity;
+    if (dom.secFilterTier) dom.secFilterTier.value = state.secFilters.tier;
+    if (dom.secFilterSinkClass) dom.secFilterSinkClass.value = state.secFilters.sinkClass;
+    if (dom.secFilterQuery && (dom.secFilterQuery.value || '').trim().toLowerCase() !== state.secFilters.query) {
+      dom.secFilterQuery.value = state.secFilters.query;
+    }
+    if (dom.secFilterReset) {
+      const hasLocalFilter =
+        state.secFilters.severity !== 'all' ||
+        state.secFilters.tier !== 'all' ||
+        state.secFilters.sinkClass !== 'all' ||
+        Boolean(state.secFilters.query);
+      dom.secFilterReset.hidden = !hasLocalFilter;
+    }
+  }
+
+  function buildGraphNodeMap() {
+    const map = new Map();
+    for (const n of (state.graph && state.graph.nodes) || []) {
+      if (n && n.id) map.set(n.id, n);
+    }
+    for (const sl of (state.graph && state.graph.slices) || []) {
+      if (sl.entrypoint && sl.entrypoint.id && sl.entrypoint.diff_state !== 'removed' && !map.has(sl.entrypoint.id)) {
+        map.set(sl.entrypoint.id, sl.entrypoint);
+      }
+      for (const n of sl.nodes || []) {
+        if (n && n.id && n.diff_state !== 'removed' && !map.has(n.id)) {
+          map.set(n.id, n);
+        }
+      }
+    }
+    return map;
+  }
+
+  function collectAllSecurityFindings() {
+    if (!state.graph) return [];
+
+    const nodeMap = buildGraphNodeMap();
+    const slices = (state.graph.slices || []).filter(
+      (sl) => !sl.entrypoint || sl.entrypoint.diff_state !== 'removed'
+    );
+
+    const nodeSliceMap = new Map();
+    const attachSliceRef = (nodeId, sl) => {
+      if (!nodeId) return;
+      let list = nodeSliceMap.get(nodeId);
+      if (!list) {
+        list = [];
+        nodeSliceMap.set(nodeId, list);
+      }
+      if (!list.some((s) => s.feature_id === sl.feature_id)) {
+        list.push(sl);
+      }
+    };
+
+    for (const sl of slices) {
+      if (sl.entrypoint) attachSliceRef(sl.entrypoint.id, sl);
+      for (const n of sl.nodes || []) {
+        if (n.diff_state !== 'removed') attachSliceRef(n.id, sl);
+      }
+    }
+    for (const list of nodeSliceMap.values()) {
+      list.sort((a, b) => {
+        const rd = trustTierRank(sliceTrustBoundary(a)) - trustTierRank(sliceTrustBoundary(b));
+        if (rd !== 0) return rd;
+        return a.feature_id.localeCompare(b.feature_id);
+      });
+    }
+
+    const findings = [];
+
+    // 1. Unguarded entrypoint-to-sink paths (HIGH).
+    for (const sl of slices) {
+      const tb = sliceTrustBoundary(sl);
+      const epName = (sl.entrypoint && sl.entrypoint.name) || sl.feature_id;
+      const unguardedEdgesBySink = new Map();
+      for (const e of sl.edges || []) {
+        if (e.diff_state === 'removed' || !e.unguarded_risk) continue;
+        const target = nodeMap.get(e.to);
+        if (target && target.diff_state === 'removed') continue;
+        if (!unguardedEdgesBySink.has(e.to)) {
+          unguardedEdgesBySink.set(e.to, e);
+        }
+      }
+
+      for (const [sinkId, edge] of unguardedEdgesBySink.entries()) {
+        const sinkNode = nodeMap.get(sinkId) || {
+          id: sinkId,
+          name: sinkId,
+          layer: 'sink',
+          sink_class: '',
+          file: '',
+          start_line: 0,
+          controls: [],
+        };
+        const sinkClass = sinkNode.sink_class || '';
+        findings.push({
+          id: 'unguarded:' + sl.feature_id + ':' + sinkId,
+          severity: 'HIGH',
+          severityRank: 0,
+          issueKind: 'unguarded_path',
+          issueLabel: 'Unguarded Path',
+          sinkClass,
+          nodeId: sinkNode.id,
+          nodeName: sinkNode.name || sinkNode.id,
+          nodeLayer: sinkNode.layer || 'sink',
+          file: sinkNode.file || '',
+          startLine: sinkNode.start_line || 0,
+          sliceId: sl.feature_id,
+          sliceRefs: [sl],
+          trustBoundary: tb,
+          entrypointName: epName,
+          controls: edge.controls || sinkNode.controls || [],
+          detail: 'Reachable from ' + epName + ' without recognized auth or validation controls',
+        });
+      }
+    }
+
+    // 2. Metadata risk flags across all graph nodes (HIGH / MEDIUM).
+    for (const [nodeId, node] of nodeMap.entries()) {
+      if (node.diff_state === 'removed') continue;
+      const flags = collectNodeSecurityFlags(node);
+      const allFlagKeys = flags.high.concat(flags.warn);
+      if (allFlagKeys.length === 0) continue;
+
+      const sliceRefs = nodeSliceMap.get(nodeId) || [];
+      const primarySlice = sliceRefs.length > 0 ? sliceRefs[0] : null;
+      const tb = primarySlice
+        ? sliceTrustBoundary(primarySlice)
+        : (node.trust_boundary || 'orphan');
+      const epName = primarySlice
+        ? ((primarySlice.entrypoint && primarySlice.entrypoint.name) || primarySlice.feature_id)
+        : 'Orphan (0 entrypoints)';
+
+      for (const flagKey of allFlagKeys) {
+        const info = METADATA_FLAG_INFO[flagKey] || {
+          severity: 'MEDIUM',
+          severityRank: 1,
+          detail: flagKey,
+        };
+        findings.push({
+          id: 'flag:' + nodeId + ':' + flagKey,
+          severity: info.severity,
+          severityRank: info.severityRank,
+          issueKind: flagKey,
+          issueLabel: flagKey,
+          sinkClass: node.sink_class || '',
+          nodeId: node.id,
+          nodeName: node.name || node.id,
+          nodeLayer: node.layer || '',
+          file: node.file || '',
+          startLine: node.start_line || 0,
+          sliceId: primarySlice ? primarySlice.feature_id : '',
+          sliceRefs,
+          trustBoundary: tb,
+          entrypointName: epName,
+          controls: node.controls || [],
+          detail: info.detail,
+        });
+      }
+    }
+
+    // 3. Orphan sinks with 0 reachable entrypoints (INFO).
+    for (const [nodeId, node] of nodeMap.entries()) {
+      if (node.layer !== 'sink' || node.diff_state === 'removed') continue;
+      const reaching = (node.reverse_reachable_from || []).length;
+      const sliceRefs = nodeSliceMap.get(nodeId) || [];
+      if (reaching === 0 && sliceRefs.length === 0) {
+        findings.push({
+          id: 'orphan:' + nodeId,
+          severity: 'INFO',
+          severityRank: 2,
+          issueKind: 'orphan_sink',
+          issueLabel: 'Orphan Sink',
+          sinkClass: node.sink_class || '',
+          nodeId: node.id,
+          nodeName: node.name || node.id,
+          nodeLayer: 'sink',
+          file: node.file || '',
+          startLine: node.start_line || 0,
+          sliceId: '',
+          sliceRefs: [],
+          trustBoundary: 'orphan',
+          entrypointName: 'Orphan (0 entrypoints)',
+          controls: node.controls || [],
+          detail: '0 reachable entrypoints; inspect background workers or indirect calls',
+        });
+      }
+    }
+
+    findings.sort((a, b) => {
+      if (a.severityRank !== b.severityRank) return a.severityRank - b.severityRank;
+      const tbDiff = trustTierRank(a.trustBoundary) - trustTierRank(b.trustBoundary);
+      if (tbDiff !== 0) return tbDiff;
+      const epDiff = findingsCollator.compare(a.entrypointName, b.entrypointName);
+      if (epDiff !== 0) return epDiff;
+      const nodeDiff = findingsCollator.compare(a.nodeName, b.nodeName);
+      if (nodeDiff !== 0) return nodeDiff;
+      return findingsCollator.compare(a.issueLabel, b.issueLabel);
+    });
+
+    return findings;
+  }
+
+  function findingMatchesFilters(f) {
+    if (state.secFilters.severity !== 'all' && f.severity !== state.secFilters.severity) {
+      return false;
+    }
+
+    if (state.secFilters.sinkClass !== 'all') {
+      if (state.secFilters.sinkClass === 'none') {
+        if (f.sinkClass) return false;
+      } else if (f.sinkClass !== state.secFilters.sinkClass) {
+        return false;
+      }
+    }
+
+    const activeTierFilter = state.secFilters.tier;
+    if (f.sliceRefs.length > 0) {
+      const tierMatched = f.sliceRefs.some((sl) => {
+        const tb = sliceTrustBoundary(sl);
+        return trustBoundaryMatchesFilter(tb, state.trustTier) && trustBoundaryMatchesFilter(tb, activeTierFilter);
+      });
+      if (!tierMatched) return false;
+    } else {
+      if (activeTierFilter === 'orphan') {
+        if (state.trustTier !== 'all') return false;
+      } else if (activeTierFilter !== 'all' || state.trustTier !== 'all') {
+        return false;
+      }
+    }
+
+    const checkQuery = (rawQ) => {
+      const q = (rawQ || '').trim().toLowerCase();
+      if (!q) return true;
+      const fields = [
+        f.severity,
+        f.issueLabel,
+        f.issueKind,
+        f.nodeName,
+        f.nodeId,
+        f.sinkClass,
+        f.file,
+        f.trustBoundary,
+        f.entrypointName,
+        f.detail,
+        ...(f.controls || []),
+        ...f.sliceRefs.map((sl) => (sl.entrypoint && sl.entrypoint.name) || sl.feature_id),
+      ];
+      return fields.some((val) => String(val || '').toLowerCase().includes(q));
+    };
+
+    if (!checkQuery(state.filter)) return false;
+    if (!checkQuery(state.secFilters.query)) return false;
+    return true;
+  }
+
+  function findingSortValue(f, col) {
+    switch (col) {
+      case 'severity':
+        return f.severityRank;
+      case 'issue':
+        return f.issueLabel;
+      case 'trust':
+        return (f.trustBoundary === 'orphan' ? 'Orphan' : trustBoundaryLabel(f.trustBoundary)) + ' ' + f.entrypointName;
+      case 'sink_class':
+        return f.sinkClass || '';
+      case 'target':
+        return f.nodeName + ' ' + f.file;
+      default:
+        return f.severityRank;
+    }
+  }
+
+  function sortFindingsList(list) {
+    const { col, dir } = state.secSort;
+    const factor = dir === 'descending' ? -1 : 1;
+    const isNum = col === 'severity';
+    return list.slice().sort((a, b) => {
+      const va = findingSortValue(a, col);
+      const vb = findingSortValue(b, col);
+      const cmp = isNum ? (va - vb) : findingsCollator.compare(String(va), String(vb));
+      if (cmp !== 0) return factor * cmp;
+      if (a.severityRank !== b.severityRank) return a.severityRank - b.severityRank;
+      const tbDiff = trustTierRank(a.trustBoundary) - trustTierRank(b.trustBoundary);
+      if (tbDiff !== 0) return tbDiff;
+      return findingsCollator.compare(a.nodeName, b.nodeName);
+    });
+  }
+
+  function pickTargetSliceForFinding(f) {
+    if (!f || !Array.isArray(f.sliceRefs) || f.sliceRefs.length === 0) return null;
+    const preferred = f.sliceRefs.find((sl) => {
+      const tb = sliceTrustBoundary(sl);
+      return trustBoundaryMatchesFilter(tb, state.trustTier) && trustBoundaryMatchesFilter(tb, state.secFilters.tier);
+    });
+    return preferred || f.sliceRefs[0];
+  }
+
+  async function navigateToSliceNode(targetSlice, nodeId, announceMsg) {
+    state.blastReqSeq++;
+    state.hoveredNodeId = '';
+    state.selectedEdgeKey = '';
+    state.blastRadius = null;
+    state.selectedNodeId = nodeId;
+
+    if (targetSlice) {
+      state.activeSliceId = targetSlice.feature_id;
+      if (state.mode === 'security') {
+        state.securityView = 'swimlane';
+      }
+      const targetNode = findNodeById(nodeId);
+      if (state.mode === 'security' || (targetNode && targetNode.layer === 'sink')) {
+        const stillCurrent = await triggerBlastRadius(nodeId, false);
+        if (!stillCurrent) return;
+      } else {
+        renderAll();
+      }
+      if (state.mode === 'security' && state.securityView !== 'swimlane') return;
+      const card = state.nodeCardMap.get(nodeId);
+      if (card) {
+        card.focus({ preventScroll: false });
+        card.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+      }
+    } else {
+      renderAll();
+      if (dom.inspectorClose && !dom.inspectorDrawer.hidden) {
+        dom.inspectorClose.focus();
+      }
+    }
+
+    if (announceMsg) {
+      announce(announceMsg);
+    }
+  }
+
+  function activateFinding(f) {
+    const targetSlice = pickTargetSliceForFinding(f);
+    const msg = targetSlice
+      ? ('Jumped to ' + f.nodeName + ' in ' + ((targetSlice.entrypoint && targetSlice.entrypoint.name) || targetSlice.feature_id))
+      : ('Inspecting orphan sink ' + f.nodeName);
+    navigateToSliceNode(targetSlice, f.nodeId, msg);
+  }
+
+  function activateMatrixCell(sl, targetNode) {
+    if (!sl || !targetNode) return;
+    const epName = (sl.entrypoint && sl.entrypoint.name) || sl.feature_id;
+    navigateToSliceNode(sl, targetNode.id, 'Inspecting ' + targetNode.name + ' from ' + epName);
+  }
+
+  function sliceActiveEdgeMaps(sl) {
+    const unguardedIds = new Set();
+    const activeTargets = new Set();
+    const edges = (sl && sl.edges) || [];
+    for (const e of edges) {
+      if (e.diff_state === 'removed') continue;
+      activeTargets.add(e.to);
+      if (e.unguarded_risk) {
+        unguardedIds.add(e.to);
+      }
+    }
+    return { unguardedIds, activeTargets, hasEdges: edges.length > 0 };
+  }
+
+  function activeSecuritySlices(applySecTierFilter) {
+    return visibleSlicesList().filter((sl) => {
+      if (sl.entrypoint && sl.entrypoint.diff_state === 'removed') return false;
+      if (applySecTierFilter && state.secFilters.tier !== 'all' && state.secFilters.tier !== 'orphan') {
+        return trustBoundaryMatchesFilter(sliceTrustBoundary(sl), state.secFilters.tier);
+      }
+      return true;
+    });
+  }
+
+  function evaluateSinkCell(sl, sinksInCell, precomputedMaps) {
+    if (!sinksInCell || sinksInCell.length === 0) {
+      return { status: 'blank', count: 0, unguarded: 0, metaRisk: 0, targetNode: null };
+    }
+    const { unguardedIds } = precomputedMaps || sliceActiveEdgeMaps(sl);
+
+    let unguarded = 0;
+    let metaRisk = 0;
+    const flagSet = new Set();
+    let bestTarget = null;
+    let bestScore = -1;
+
+    for (const s of sinksInCell) {
+      const isUng = unguardedIds.has(s.id);
+      const flags = collectNodeSecurityFlags(s);
+      if (isUng) unguarded++;
+      if (flags.high.length > 0 || flags.warn.length > 0) metaRisk++;
+      for (const f of flags.high) flagSet.add(f);
+      for (const f of flags.warn) flagSet.add(f);
+
+      const score = (isUng ? 100 : 0) + flags.high.length * 20 + flags.warn.length * 5;
+      if (score > bestScore) {
+        bestScore = score;
+        bestTarget = s;
+      }
+    }
+
+    let status = 'guarded';
+    if (unguarded > 0) status = 'unguarded';
+    else if (metaRisk > 0) status = 'warn';
+
+    return {
+      status,
+      count: sinksInCell.length,
+      unguarded,
+      metaRisk,
+      flags: Array.from(flagSet),
+      targetNode: bestTarget,
+    };
+  }
+
+  function buildSecurityMatrixData() {
+    const slices = activeSecuritySlices(true);
+    slices.sort((a, b) => {
+      const tbDiff = trustTierRank(sliceTrustBoundary(a)) - trustTierRank(sliceTrustBoundary(b));
+      if (tbDiff !== 0) return tbDiff;
+      const ra = summarizeSliceRisks(a);
+      const rb = summarizeSliceRisks(b);
+      const aScore = ra.unguardedSinks * 100 + ra.highCount * 20 + ra.warnCount * 5;
+      const bScore = rb.unguardedSinks * 100 + rb.highCount * 20 + rb.warnCount * 5;
+      if (bScore !== aScore) return bScore - aScore;
+      return a.feature_id.localeCompare(b.feature_id);
+    });
+
+    const edgeMapsBySlice = new Map();
+    for (const sl of slices) {
+      edgeMapsBySlice.set(sl.feature_id, sliceActiveEdgeMaps(sl));
+    }
+
+    const activeSliceSinks = (sl) => {
+      const maps = edgeMapsBySlice.get(sl.feature_id) || sliceActiveEdgeMaps(sl);
+      return (sl.nodes || []).filter(
+        (n) => n.layer === 'sink' && n.diff_state !== 'removed' && (!maps.hasEdges || maps.activeTargets.has(n.id))
+      );
+    };
+
+    if (state.matrixMode === 'sinks') {
+      const sinkRiskMap = buildSinkRiskMap(slices);
+      const reachableSinks = new Map();
+      for (const sl of slices) {
+        for (const n of activeSliceSinks(sl)) {
+          if (!reachableSinks.has(n.id)) reachableSinks.set(n.id, n);
+        }
+      }
+      const allReachable = Array.from(reachableSinks.values());
+      const filterMatched = state.filter
+        ? allReachable.filter((n) => matchesFilter(n.name) || matchesFilter(n.sink_class) || matchesFilter(n.file))
+        : allReachable;
+      // Preserve reachable sinks when the search query matched an entrypoint/route/control rather than a sink field.
+      const sinkCols = filterMatched.length > 0 ? filterMatched : allReachable;
+      sinkCols.sort((a, b) => {
+        const ra = sinkRiskMap.get(a.id) || { riskScore: 0 };
+        const rb = sinkRiskMap.get(b.id) || { riskScore: 0 };
+        if (rb.riskScore !== ra.riskScore) return rb.riskScore - ra.riskScore;
+        return findingsCollator.compare(a.name || a.id, b.name || b.id);
+      });
+
+      const capped = sinkCols.slice(0, MAX_MATRIX_SINK_COLS);
+      const nameCounts = new Map();
+      for (const s of capped) {
+        const lbl = s.name || s.id;
+        nameCounts.set(lbl, (nameCounts.get(lbl) || 0) + 1);
+      }
+      const cappedCols = capped.map((sink) => {
+        const lbl = sink.name || sink.id;
+        const dup = (nameCounts.get(lbl) || 0) > 1;
+        const loc = sink.file ? (sink.file + (sink.start_line ? ':' + sink.start_line : '')) : '';
+        return {
+          key: sink.id,
+          label: lbl,
+          sublabel: dup && loc ? ((sink.sink_class || 'sink') + ' · ' + loc) : (sink.sink_class || 'sink'),
+        };
+      });
+      return {
+        slices,
+        columns: cappedCols,
+        truncatedCols: sinkCols.length > MAX_MATRIX_SINK_COLS ? (sinkCols.length - MAX_MATRIX_SINK_COLS) : 0,
+        getCell: (sl, col) => {
+          const maps = edgeMapsBySlice.get(sl.feature_id);
+          const matched = activeSliceSinks(sl).filter((n) => n.id === col.key);
+          return evaluateSinkCell(sl, matched, maps);
+        },
+      };
+    }
+
+    const classSet = new Set();
+    const allGraphNodes = ((state.graph && state.graph.nodes) || []).filter(
+      (n) => n.layer === 'sink' && n.diff_state !== 'removed'
+    );
+    if (state.trustTier === 'all' && state.secFilters.tier === 'all' && !state.filter) {
+      for (const n of allGraphNodes) {
+        classSet.add(n.sink_class || 'other');
+      }
+    }
+    for (const sl of slices) {
+      for (const n of activeSliceSinks(sl)) {
+        classSet.add(n.sink_class || 'other');
+      }
+    }
+
+    const orderedClasses = [];
+    for (const c of CANONICAL_SINK_CLASSES) {
+      if (classSet.has(c)) {
+        orderedClasses.push(c);
+        classSet.delete(c);
+      }
+    }
+    for (const extra of Array.from(classSet).sort()) {
+      orderedClasses.push(extra);
+    }
+
+    const columns = orderedClasses.map((sc) => ({
+      key: sc,
+      label: sc.toUpperCase(),
+      sublabel: 'sink class',
+    }));
+
+    return {
+      slices,
+      columns,
+      truncatedCols: 0,
+      getCell: (sl, col) => {
+        const maps = edgeMapsBySlice.get(sl.feature_id);
+        const matched = activeSliceSinks(sl).filter((n) => (n.sink_class || 'other') === col.key);
+        return evaluateSinkCell(sl, matched, maps);
+      },
+    };
+  }
+
+  function renderSecurityMatrix(allFindings) {
+    if (dom.matrixModeClassesBtn) {
+      dom.matrixModeClassesBtn.setAttribute('aria-pressed', state.matrixMode === 'classes' ? 'true' : 'false');
+    }
+    if (dom.matrixModeSinksBtn) {
+      dom.matrixModeSinksBtn.setAttribute('aria-pressed', state.matrixMode === 'sinks' ? 'true' : 'false');
+    }
+
+    const orphanCount = allFindings.filter((f) => f.issueKind === 'orphan_sink').length;
+    if (dom.matrixOrphanPill) {
+      if (orphanCount > 0) {
+        dom.matrixOrphanPill.hidden = false;
+        dom.matrixOrphanPill.textContent = orphanCount + ' Orphan Sink' + (orphanCount === 1 ? '' : 's') + ' (Filter)';
+      } else {
+        dom.matrixOrphanPill.hidden = true;
+      }
+    }
+
+    const matrix = buildSecurityMatrixData();
+    if (matrix.slices.length === 0 || matrix.columns.length === 0) {
+      dom.secMatrixWrap.hidden = true;
+      if (dom.secMatrixNote) dom.secMatrixNote.hidden = true;
+      dom.secMatrixEmpty.hidden = false;
+      dom.secMatrixEmpty.textContent = matrix.slices.length === 0
+        ? 'No entrypoints match the active trust-tier or search filters.'
+        : 'No privileged sinks were extracted in this repository.';
+      dom.secMatrixHead.replaceChildren();
+      dom.secMatrixBody.replaceChildren();
+      return;
+    }
+
+    dom.secMatrixWrap.hidden = false;
+    dom.secMatrixEmpty.hidden = true;
+    if (dom.secMatrixNote) {
+      if (matrix.truncatedCols > 0) {
+        dom.secMatrixNote.hidden = false;
+        dom.secMatrixNote.textContent = 'Showing top ' + MAX_MATRIX_SINK_COLS + ' sinks by risk (+' + matrix.truncatedCols + ' more; use search filter to narrow).';
+      } else {
+        dom.secMatrixNote.hidden = true;
+      }
+    }
+
+    const headRow = el('tr');
+    const cornerTh = el('th', '', 'Entrypoint (Grouped by Trust Tier)');
+    cornerTh.setAttribute('scope', 'col');
+    headRow.appendChild(cornerTh);
+    for (const col of matrix.columns) {
+      const th = el('th');
+      th.setAttribute('scope', 'col');
+      th.appendChild(el('span', '', col.label));
+      if (col.sublabel) {
+        th.appendChild(el('span', 'matrix-col-sub', col.sublabel));
+      }
+      headRow.appendChild(th);
+    }
+    dom.secMatrixHead.replaceChildren(headRow);
+
+    const rows = [];
+    let prevTier = '';
+    for (const sl of matrix.slices) {
+      const tb = sliceTrustBoundary(sl);
+      const tr = el('tr');
+      if (state.groupByTrustTier && tb !== prevTier) {
+        if (prevTier !== '') {
+          tr.classList.add('is-tier-start');
+        }
+        prevTier = tb;
+      }
+
+      const rowTh = el('th');
+      rowTh.setAttribute('scope', 'row');
+      const labelWrap = el('div', 'matrix-row-label');
+      labelWrap.appendChild(pill(tb ? tb : 'surface', 'pill-muted'));
+      const epName = (sl.entrypoint && sl.entrypoint.name) || sl.feature_id;
+      const epSpan = el('span', 'matrix-ep-name', epName);
+      epSpan.title = epName;
+      labelWrap.appendChild(epSpan);
+      rowTh.appendChild(labelWrap);
+      tr.appendChild(rowTh);
+
+      for (const col of matrix.columns) {
+        const cell = matrix.getCell(sl, col);
+        const td = el('td');
+        if (cell.status === 'blank') {
+          const blankDot = el('span', 'matrix-blank', '·');
+          blankDot.setAttribute('aria-hidden', 'true');
+          td.appendChild(blankDot);
+          td.appendChild(el('span', 'visually-hidden', 'Unreachable'));
+        } else {
+          const cellClass = cell.status === 'unguarded'
+            ? 'cell-unguarded'
+            : (cell.status === 'warn' ? 'cell-warn' : 'cell-guarded');
+          const statusTag = cell.status === 'unguarded'
+            ? 'UNG'
+            : (cell.status === 'warn' ? 'RISK' : 'OK');
+          const btn = el('button', 'matrix-cell-btn ' + cellClass);
+          btn.type = 'button';
+          if (cell.status === 'unguarded') {
+            btn.textContent = (cell.unguarded < cell.count ? (cell.unguarded + '/' + cell.count) : cell.count) + ' ' + statusTag;
+          } else if (cell.status === 'warn') {
+            btn.textContent = (cell.metaRisk < cell.count ? (cell.metaRisk + '/' + cell.count) : cell.count) + ' ' + statusTag;
+          } else {
+            btn.textContent = cell.count + ' ' + statusTag;
+          }
+
+          const detailDesc = cell.status === 'unguarded'
+            ? (cell.unguarded + ' unguarded of ' + cell.count)
+            : (cell.status === 'warn'
+              ? (cell.metaRisk + ' metadata risk (' + (cell.flags || []).join(', ') + ')')
+              : (cell.count + ' guarded'));
+          btn.setAttribute('aria-label', epName + ' to ' + col.label + ': ' + detailDesc + ' — inspect');
+          btn.addEventListener('click', () => activateMatrixCell(sl, cell.targetNode));
+          td.appendChild(btn);
+        }
+        tr.appendChild(td);
+      }
+
+      rows.push(tr);
+    }
+
+    dom.secMatrixBody.replaceChildren(...rows);
+  }
+
+  function renderSecurityFindingsTable(allFindings) {
+    syncSecurityFilterControls();
+
+    const filtered = sortFindingsList(allFindings.filter(findingMatchesFilters));
+    if (dom.secFindingsCountBadge) {
+      dom.secFindingsCountBadge.textContent = filtered.length === allFindings.length
+        ? String(allFindings.length)
+        : (filtered.length + ' / ' + allFindings.length);
+    }
+
+    if (dom.secFindingsTable && dom.secFindingsTable.tHead && dom.secFindingsTable.tHead.rows[0]) {
+      for (const th of dom.secFindingsTable.tHead.rows[0].cells) {
+        if (!th.dataset.sortCol) continue;
+        if (th.dataset.sortCol === state.secSort.col) {
+          th.setAttribute('aria-sort', state.secSort.dir);
+        } else {
+          th.removeAttribute('aria-sort');
+        }
+      }
+    }
+
+    if (filtered.length === 0) {
+      dom.secFindingsWrap.hidden = true;
+      dom.secFindingsEmpty.hidden = false;
+      dom.secFindingsEmpty.textContent = allFindings.length === 0
+        ? 'No unguarded paths, security metadata risks, or orphan sinks found across this repository.'
+        : 'No security findings match your active severity, trust tier, sink class, or search filters.';
+      dom.secFindingsBody.replaceChildren();
+      if (dom.secFindingsFooter) dom.secFindingsFooter.hidden = true;
+      return;
+    }
+
+    dom.secFindingsWrap.hidden = false;
+    dom.secFindingsEmpty.hidden = true;
+
+    const visibleRows = state.secShowAllRows ? filtered : filtered.slice(0, MAX_FINDING_ROWS);
+    const trList = visibleRows.map((f) => {
+      const tr = el('tr', 'finding-row');
+      tr.dataset.findingId = f.id;
+      if (state.selectedNodeId && state.selectedNodeId === f.nodeId && (!f.sliceId || f.sliceRefs.some((sl) => sl.feature_id === state.activeSliceId))) {
+        tr.classList.add('is-selected-row');
+      }
+
+      const tdSev = el('td');
+      tdSev.dataset.sortValue = String(findingSortValue(f, 'severity'));
+      const sevVariant = f.severity === 'HIGH' ? 'pill-danger' : (f.severity === 'MEDIUM' ? 'pill-warn' : 'pill-muted');
+      tdSev.appendChild(pill(f.severity, sevVariant));
+      tr.appendChild(tdSev);
+
+      const tdIssue = el('td');
+      tdIssue.dataset.sortValue = String(findingSortValue(f, 'issue'));
+      tdIssue.appendChild(el('span', 'finding-issue-title', f.issueLabel));
+      tdIssue.appendChild(el('span', 'finding-issue-detail', f.detail));
+      tr.appendChild(tdIssue);
+
+      const tdTrust = el('td');
+      tdTrust.dataset.sortValue = String(findingSortValue(f, 'trust'));
+      const epWrap = el('div', 'finding-ep-wrap');
+      const badgeRow = el('div', 'badge-row');
+      badgeRow.appendChild(pill(f.trustBoundary === 'orphan' ? 'orphan' : (f.trustBoundary || 'surface'), 'pill-muted'));
+      if (f.sliceRefs.length > 1) {
+        badgeRow.appendChild(pill('+' + (f.sliceRefs.length - 1) + ' more', 'pill-muted'));
+      }
+      epWrap.appendChild(badgeRow);
+      epWrap.appendChild(el('span', 'finding-ep-name', f.entrypointName));
+      tdTrust.appendChild(epWrap);
+      tr.appendChild(tdTrust);
+
+      const tdSink = el('td');
+      tdSink.dataset.sortValue = String(findingSortValue(f, 'sink_class'));
+      tdSink.appendChild(f.sinkClass ? pill(f.sinkClass, 'pill-warn') : el('span', 'panel-subtitle', '—'));
+      tr.appendChild(tdSink);
+
+      const tdTarget = el('td');
+      tdTarget.dataset.sortValue = String(findingSortValue(f, 'target'));
+      const targetBtn = el('button', 'finding-target-btn');
+      targetBtn.type = 'button';
+      targetBtn.setAttribute('aria-label', 'Inspect ' + f.issueLabel + ' on ' + f.nodeName + (f.sliceId ? ' in ' + f.entrypointName : ''));
+      targetBtn.appendChild(el('span', 'finding-node-name', f.nodeName));
+      if (f.file) {
+        targetBtn.appendChild(el('span', 'finding-loc', f.file + (f.startLine ? ':' + f.startLine : '')));
+      }
+      targetBtn.addEventListener('click', () => activateFinding(f));
+      tdTarget.appendChild(targetBtn);
+      tr.appendChild(tdTarget);
+
+      const tdAct = el('td');
+      const actWrap = el('div', 'finding-actions-cell');
+      if (f.controls && f.controls.length > 0) {
+        for (const c of f.controls.slice(0, 2)) {
+          actWrap.appendChild(pill(c, 'pill-safe'));
+        }
+        if (f.controls.length > 2) {
+          actWrap.appendChild(pill('+' + (f.controls.length - 2), 'pill-muted'));
+        }
+      } else {
+        actWrap.appendChild(pill('No controls', 'pill-muted'));
+      }
+      const inspectBtn = el('button', 'btn-secondary finding-inspect-btn', 'Inspect');
+      inspectBtn.type = 'button';
+      inspectBtn.setAttribute('aria-label', 'Jump to and inspect ' + f.nodeName);
+      inspectBtn.addEventListener('click', () => activateFinding(f));
+      actWrap.appendChild(inspectBtn);
+      tdAct.appendChild(actWrap);
+      tr.appendChild(tdAct);
+
+      tr.addEventListener('click', (ev) => {
+        if (ev.target && ev.target.closest('button')) return;
+        activateFinding(f);
+      });
+
+      return tr;
+    });
+
+    dom.secFindingsBody.replaceChildren(...trList);
+
+    if (dom.secFindingsFooter) {
+      const truncated = !state.secShowAllRows && filtered.length > MAX_FINDING_ROWS;
+      dom.secFindingsFooter.hidden = !truncated;
+      if (truncated && dom.secFindingsLimitNote) {
+        dom.secFindingsLimitNote.textContent = 'Showing top ' + MAX_FINDING_ROWS + ' of ' + filtered.length + ' findings. Use filters to narrow or load all rows.';
+      }
+    }
+  }
+
+  function sortFindingsTableByHeader(button) {
+    const th = button && button.closest('th');
+    if (!th || !th.dataset.sortCol) return;
+
+    const col = th.dataset.sortCol;
+    const dir = th.getAttribute('aria-sort') === 'ascending' ? 'descending' : 'ascending';
+    state.secSort = { col, dir };
+
+    const allFindings = collectAllSecurityFindings();
+    const filteredCount = allFindings.filter(findingMatchesFilters).length;
+    if (filteredCount > MAX_FINDING_ROWS && !state.secShowAllRows) {
+      renderSecurityFindingsTable(allFindings);
+      announce('Sorted findings by ' + button.textContent.trim() + ', ' + dir + ', ' + filteredCount + ' rows');
+      return;
+    }
+
+    const headerCells = dom.secFindingsTable.tHead.rows[0].cells;
+    for (const cell of headerCells) {
+      cell.removeAttribute('aria-sort');
+    }
+    th.setAttribute('aria-sort', dir);
+
+    const tbody = dom.secFindingsBody;
+    const colIdx = th.cellIndex;
+    const isNum = th.dataset.type === 'number';
+    const factor = dir === 'ascending' ? 1 : -1;
+
+    const rows = Array.from(tbody.rows);
+    rows.sort((a, b) => {
+      const va = a.cells[colIdx] ? (a.cells[colIdx].dataset.sortValue ?? a.cells[colIdx].textContent.trim()) : '';
+      const vb = b.cells[colIdx] ? (b.cells[colIdx].dataset.sortValue ?? b.cells[colIdx].textContent.trim()) : '';
+      return factor * (isNum ? (Number(va) - Number(vb)) : findingsCollator.compare(va, vb));
+    });
+
+    for (const row of rows) {
+      if (typeof tbody.moveBefore === 'function') {
+        tbody.moveBefore(row, null);
+      } else {
+        tbody.appendChild(row);
+      }
+    }
+    announce('Sorted findings by ' + button.textContent.trim() + ', ' + dir + ', ' + rows.length + ' rows');
+  }
+
+  function renderSecurityDashboard() {
+    const isSecurityMode = state.mode === 'security';
+    const showDashboard = isSecurityMode && state.securityView === 'dashboard';
+
+    if (dom.securitySubviewBar) {
+      dom.securitySubviewBar.hidden = !isSecurityMode;
+    }
+    if (dom.secViewDashboardBtn) {
+      dom.secViewDashboardBtn.setAttribute('aria-pressed', state.securityView === 'dashboard' ? 'true' : 'false');
+    }
+    if (dom.secViewSwimlaneBtn) {
+      dom.secViewSwimlaneBtn.setAttribute('aria-pressed', state.securityView === 'swimlane' ? 'true' : 'false');
+    }
+
+    if (dom.securityDashboard) dom.securityDashboard.hidden = !showDashboard;
+    if (dom.sliceToolbar) dom.sliceToolbar.hidden = showDashboard;
+    if (dom.edgeLegend) dom.edgeLegend.hidden = showDashboard;
+    if (dom.swimlaneStage) dom.swimlaneStage.hidden = showDashboard;
+
+    if (!isSecurityMode) return;
+
+    const allFindings = collectAllSecurityFindings();
+    if (dom.secPosturePills) {
+      const highCount = allFindings.filter((f) => f.severity === 'HIGH').length;
+      const medCount = allFindings.filter((f) => f.severity === 'MEDIUM').length;
+      const orphanCount = allFindings.filter((f) => f.issueKind === 'orphan_sink').length;
+      const slices = activeSecuritySlices(false);
+      const guardedSlices = slices.filter((sl) => summarizeSliceRisks(sl).totalIssues === 0).length;
+
+      const pills = [];
+      pills.push(pill(highCount + ' HIGH', highCount > 0 ? 'pill-danger' : 'pill-safe'));
+      pills.push(pill(medCount + ' MEDIUM', medCount > 0 ? 'pill-warn' : 'pill-muted'));
+      if (orphanCount > 0) {
+        pills.push(pill(orphanCount + ' Orphan', 'pill-muted'));
+      }
+      pills.push(pill(guardedSlices + '/' + slices.length + ' Guarded Slices', guardedSlices === slices.length && slices.length > 0 ? 'pill-safe' : 'pill-muted'));
+      dom.secPosturePills.replaceChildren(...pills);
+    }
+
+    if (!showDashboard) return;
+
+    renderSecurityMatrix(allFindings);
+    renderSecurityFindingsTable(allFindings);
+  }
+
   for (const tab of dom.tabs) {
     tab.addEventListener('click', () => {
       setMode(tab.dataset.mode, false);
@@ -1933,15 +2923,128 @@
     });
   }
 
+  if (dom.secViewDashboardBtn) {
+    dom.secViewDashboardBtn.addEventListener('click', () => {
+      state.blastReqSeq++;
+      state.securityView = 'dashboard';
+      state.hoveredNodeId = '';
+      renderAll();
+      announce('Switched to Security Posture Dashboard.');
+    });
+  }
+
+  if (dom.secViewSwimlaneBtn) {
+    dom.secViewSwimlaneBtn.addEventListener('click', () => {
+      state.blastReqSeq++;
+      state.securityView = 'swimlane';
+      state.hoveredNodeId = '';
+      renderAll();
+      announce('Switched to Security Slice Swimlane.');
+    });
+  }
+
+  if (dom.matrixModeClassesBtn) {
+    dom.matrixModeClassesBtn.addEventListener('click', () => {
+      state.matrixMode = 'classes';
+      renderSecurityMatrix(collectAllSecurityFindings());
+      announce('Matrix grouped by sink class.');
+    });
+  }
+
+  if (dom.matrixModeSinksBtn) {
+    dom.matrixModeSinksBtn.addEventListener('click', () => {
+      state.matrixMode = 'sinks';
+      renderSecurityMatrix(collectAllSecurityFindings());
+      announce('Matrix expanded to individual sinks.');
+    });
+  }
+
+  if (dom.matrixOrphanPill) {
+    dom.matrixOrphanPill.addEventListener('click', () => {
+      state.secFilters.severity = 'INFO';
+      state.secFilters.tier = 'orphan';
+      state.trustTier = 'all';
+      state.secShowAllRows = false;
+      syncTrustControls();
+      renderAll();
+      if (dom.secFindingsWrap) {
+        dom.secFindingsWrap.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      }
+      announce('Filtered findings table to orphan sinks.');
+    });
+  }
+
+  if (dom.secFilterSeverity) {
+    dom.secFilterSeverity.addEventListener('change', () => {
+      state.secFilters.severity = dom.secFilterSeverity.value || 'all';
+      state.secShowAllRows = false;
+      renderSecurityFindingsTable(collectAllSecurityFindings());
+      announce('Filtered findings severity: ' + state.secFilters.severity);
+    });
+  }
+
+  if (dom.secFilterTier) {
+    dom.secFilterTier.addEventListener('change', () => {
+      state.secFilters.tier = dom.secFilterTier.value || 'all';
+      state.trustTier = mapSecFilterToTopTier(state.secFilters.tier);
+      state.secShowAllRows = false;
+      syncTrustControls();
+      renderAll();
+      announce('Filtered findings trust tier: ' + state.secFilters.tier);
+    });
+  }
+
+  if (dom.secFilterSinkClass) {
+    dom.secFilterSinkClass.addEventListener('change', () => {
+      state.secFilters.sinkClass = dom.secFilterSinkClass.value || 'all';
+      state.secShowAllRows = false;
+      renderSecurityFindingsTable(collectAllSecurityFindings());
+      announce('Filtered findings sink class: ' + state.secFilters.sinkClass);
+    });
+  }
+
+  if (dom.secFilterQuery) {
+    dom.secFilterQuery.addEventListener('input', () => {
+      state.secFilters.query = dom.secFilterQuery.value.trim().toLowerCase();
+      state.secShowAllRows = false;
+      renderSecurityFindingsTable(collectAllSecurityFindings());
+    });
+  }
+
+  if (dom.secFilterReset) {
+    dom.secFilterReset.addEventListener('click', () => {
+      state.secFilters = { severity: 'all', tier: 'all', sinkClass: 'all', query: '' };
+      state.secShowAllRows = false;
+      state.trustTier = 'all';
+      syncTrustControls();
+      renderAll();
+      announce('Reset security findings filters.');
+    });
+  }
+
+  if (dom.secFindingsShowAll) {
+    dom.secFindingsShowAll.addEventListener('click', () => {
+      state.secShowAllRows = true;
+      renderSecurityFindingsTable(collectAllSecurityFindings());
+      announce('Showing all security findings.');
+    });
+  }
+
+  if (dom.secFindingsTable && dom.secFindingsTable.tHead) {
+    for (const btn of dom.secFindingsTable.tHead.querySelectorAll('button.sort-btn')) {
+      btn.addEventListener('click', () => sortFindingsTableByHeader(btn));
+    }
+  }
+
   for (const btn of dom.tierBtns) {
     btn.addEventListener('click', () => {
+      state.blastReqSeq++;
       state.trustTier = btn.dataset.tier || 'all';
+      state.secFilters.tier = mapTopTierToSecFilter(state.trustTier);
+      state.secShowAllRows = false;
       state.hoveredNodeId = '';
       syncTrustControls();
-      renderHeaderAndKPIs();
-      renderSidebar();
-      renderSwimlane();
-      renderInspector();
+      renderAll();
       announce('Filtered trust tier: ' + state.trustTier);
     });
   }
@@ -1951,12 +3054,14 @@
       state.groupByTrustTier = !state.groupByTrustTier;
       syncTrustControls();
       renderSidebar();
+      renderSecurityDashboard();
       renderSwimlane();
       announce(state.groupByTrustTier ? 'Grouped slices by trust tier.' : 'Disabled trust-tier grouping.');
     });
   }
 
   function jumpToRiskyTarget(preferUnguarded) {
+    state.blastReqSeq++;
     state.mode = 'security';
     state.hoveredNodeId = '';
     state.blastRadius = null;
@@ -1969,6 +3074,7 @@
     });
 
     if (matchSlice) {
+      state.securityView = 'swimlane';
       state.activeSliceId = matchSlice.feature_id;
       const riskyNode = (matchSlice.nodes || []).find((n) => {
         const fl = collectNodeSecurityFlags(n);
@@ -1982,6 +3088,7 @@
         state.selectedEdgeKey = '';
       }
     } else if (!preferUnguarded) {
+      state.securityView = 'dashboard';
       const riskySink = ((state.graph && state.graph.nodes) || []).find((n) => {
         if (n.layer !== 'sink') return false;
         const fl = collectNodeSecurityFlags(n);
@@ -1991,6 +3098,8 @@
         state.selectedNodeId = riskySink.id;
         state.selectedEdgeKey = '';
       }
+    } else {
+      state.securityView = 'dashboard';
     }
 
     renderAll();
@@ -2007,9 +3116,11 @@
 
   dom.filterInput.addEventListener('input', () => {
     state.filter = dom.filterInput.value.trim().toLowerCase();
+    state.secShowAllRows = false;
     state.hoveredNodeId = '';
     renderHeaderAndKPIs();
     renderSidebar();
+    renderSecurityDashboard();
     renderSwimlane();
   });
 
@@ -2025,15 +3136,18 @@
   }
 
   dom.clearBlastBtn.addEventListener('click', () => {
+    state.blastReqSeq++;
     state.blastRadius = null;
     renderAll();
     announce('Cleared reverse blast radius filter.');
   });
 
   dom.inspectorClose.addEventListener('click', () => {
+    state.blastReqSeq++;
     state.selectedNodeId = '';
     state.selectedEdgeKey = '';
     state.hoveredNodeId = '';
+    renderSecurityDashboard();
     renderSwimlane();
     renderInspector();
     announce('Closed inspector.');
@@ -2041,9 +3155,11 @@
 
   document.addEventListener('keydown', (ev) => {
     if (ev.key === 'Escape' && (state.selectedNodeId || state.selectedEdgeKey || state.blastRadius)) {
+      state.blastReqSeq++;
       state.selectedNodeId = '';
       state.selectedEdgeKey = '';
       state.hoveredNodeId = '';
+      renderSecurityDashboard();
       renderSwimlane();
       renderInspector();
     }

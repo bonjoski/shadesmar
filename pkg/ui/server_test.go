@@ -795,3 +795,215 @@ func TestServerUIUnit01ConnectivityAndSecurityRollups(t *testing.T) {
 		}
 	}
 }
+
+func TestServerUIUnit02SecurityPostureDashboardAndMatrix(t *testing.T) {
+	indexBytes, err := fs.ReadFile(staticFiles, "static/index.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	indexBody := string(indexBytes)
+	for _, tok := range []string{
+		`id="security-subview-bar"`,
+		`id="sec-view-dashboard-btn"`,
+		`id="sec-view-swimlane-btn"`,
+		`id="security-dashboard"`,
+		`id="sec-matrix-table"`,
+		`id="matrix-mode-classes"`,
+		`id="matrix-mode-sinks"`,
+		`id="matrix-orphan-pill"`,
+		`id="sec-findings-table"`,
+		`id="sec-filter-severity"`,
+		`id="sec-filter-tier"`,
+		`id="sec-filter-sink-class"`,
+		`id="sec-filter-query"`,
+		`id="sec-filter-reset"`,
+		`data-sort-col="severity"`,
+		`data-sort-col="issue"`,
+		`data-sort-col="trust"`,
+		`data-sort-col="sink_class"`,
+		`data-sort-col="target"`,
+		`class="sort-btn"`,
+	} {
+		if !strings.Contains(indexBody, tok) {
+			t.Fatalf("index.html missing UNIT-02 token %q", tok)
+		}
+	}
+	if strings.Contains(strings.ToLower(indexBody), " style=") {
+		t.Fatalf("index.html must not contain inline style= attributes under strict style-src 'self' CSP")
+	}
+
+	cssBytes, err := fs.ReadFile(staticFiles, "static/styles.css")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cssBody := string(cssBytes)
+	for _, tok := range []string{
+		".security-subview-bar",
+		".security-dashboard",
+		".matrix-table",
+		".matrix-cell-btn.cell-unguarded",
+		".matrix-cell-btn.cell-warn",
+		".matrix-cell-btn.cell-guarded",
+		".matrix-blank",
+		".findings-table",
+		`th[aria-sort="ascending"]`,
+		`th[aria-sort="descending"]`,
+		"@container (width < 580px)",
+	} {
+		if !strings.Contains(cssBody, tok) {
+			t.Fatalf("styles.css missing UNIT-02 selector %q", tok)
+		}
+	}
+
+	jsBytes, err := fs.ReadFile(staticFiles, "static/app.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	jsBody := string(jsBytes)
+	for _, tok := range []string{
+		"securityView",
+		"collectAllSecurityFindings",
+		"findingMatchesFilters",
+		"buildSecurityMatrixData",
+		"evaluateSinkCell",
+		"renderSecurityMatrix",
+		"renderSecurityFindingsTable",
+		"renderSecurityDashboard",
+		"activeSecuritySlices",
+		"blastReqSeq",
+		"activateFinding",
+		"activateMatrixCell",
+		"sortFindingsTableByHeader",
+		"insecure_skip_verify",
+		"weak_tls",
+		"missing_timeout",
+		"missing_context",
+		"orphan_sink",
+	} {
+		if !strings.Contains(jsBody, tok) {
+			t.Fatalf("app.js missing UNIT-02 token %q", tok)
+		}
+	}
+	for _, styleSink := range []string{".style.", "cssText", `setAttribute('style'`, `setAttribute("style"`} {
+		if strings.Contains(jsBody, styleSink) {
+			t.Fatalf("app.js contains inline style sink %q forbidden under strict style-src 'self'", styleSink)
+		}
+	}
+
+	// Build a multi-tier ArchGraph exercising unguarded paths, HIGH/MEDIUM metadata flags,
+	// guarded sinks, and an orphan sink for live API + CSP verification.
+	g := &graph.ArchGraph{
+		RepoName: "posture-demo",
+		Nodes: []graph.Node{
+			{ID: "surface:http:GET /exec", Layer: graph.LayerSurface, Kind: "http_route", Name: "GET /exec <img src=x onerror=alert(1)>", File: "http.go", StartLine: 10},
+			{ID: "surface:http:POST /tls", Layer: graph.LayerSurface, Kind: "http_route", Name: "POST /tls", File: "http.go", StartLine: 25},
+			{ID: "surface:mcp:query", Layer: graph.LayerSurface, Kind: "mcp_tool", Name: "mcp_query", File: "mcp.go", StartLine: 12},
+			{ID: "surface:cli:sync", Layer: graph.LayerSurface, Kind: "cli_cmd", Name: "cli sync", File: "cli.go", StartLine: 8},
+			{ID: "middleware:AuthHTTP", Layer: graph.LayerMiddleware, Kind: "middleware", Name: "RequireAuthHTTP", Controls: []string{"auth_jwt"}},
+			{ID: "middleware:AuthMCP", Layer: graph.LayerMiddleware, Kind: "middleware", Name: "RequireAuthMCP", Controls: []string{"auth_jwt"}},
+			{ID: "domain:tlsSvc", Layer: graph.LayerDomain, Kind: "func", Name: "tlsSvc", File: "tls.go", StartLine: 15},
+			{ID: "domain:mcpSvc", Layer: graph.LayerDomain, Kind: "func", Name: "mcpSvc", File: "mcp.go", StartLine: 18},
+			{ID: "domain:cliSvc", Layer: graph.LayerDomain, Kind: "func", Name: "cliSvc", File: "cli.go", StartLine: 12},
+			{ID: "sink:exec:cmd", Layer: graph.LayerSink, Kind: "sink", SinkClass: graph.SinkExec, Name: "os/exec.Command", File: "exec.go", StartLine: 40, Metadata: map[string]string{"missing_context": "true"}},
+			{ID: "sink:tls:weak", Layer: graph.LayerSink, Kind: "sink", SinkClass: graph.SinkTLS, Name: "tls.ConfigWeak", File: "tls.go", StartLine: 18, Metadata: map[string]string{"weak_tls": "true"}},
+			{ID: "sink:ssrf:dial", Layer: graph.LayerSink, Kind: "sink", SinkClass: graph.SinkSSRF, Name: "net.Dial", File: "dial.go", StartLine: 22, Metadata: map[string]string{"missing_timeout": "true"}},
+			{ID: "sink:sql:db", Layer: graph.LayerSink, Kind: "sink", SinkClass: graph.SinkSQL, Name: "db.QueryContext", File: "db.go", StartLine: 55, Controls: []string{"parameterized_sql"}},
+			{ID: "sink:tls:insecure", Layer: graph.LayerSink, Kind: "sink", SinkClass: graph.SinkTLS, Name: "tls.ConfigInsecure", File: "cli_tls.go", StartLine: 14, Metadata: map[string]string{"insecure_skip_verify": "true"}},
+			{ID: "sink:secret:orphan", Layer: graph.LayerSink, Kind: "sink", SinkClass: graph.SinkSecret, Name: "os.Getenv", File: "bg.go", StartLine: 9},
+		},
+		Edges: []graph.Edge{
+			{From: "surface:http:GET /exec", To: "sink:exec:cmd", Kind: graph.EdgeReadsWrites},
+			{From: "surface:http:POST /tls", To: "middleware:AuthHTTP", Kind: graph.EdgeRoutesTo, Controls: []string{"auth_jwt"}},
+			{From: "middleware:AuthHTTP", To: "domain:tlsSvc", Kind: graph.EdgeGuards, Controls: []string{"auth_jwt"}},
+			{From: "domain:tlsSvc", To: "sink:tls:weak", Kind: graph.EdgeReadsWrites},
+			{From: "domain:tlsSvc", To: "sink:ssrf:dial", Kind: graph.EdgeReadsWrites},
+			{From: "surface:mcp:query", To: "middleware:AuthMCP", Kind: "routes_to", Controls: []string{"auth_jwt"}},
+			{From: "middleware:AuthMCP", To: "domain:mcpSvc", Kind: graph.EdgeGuards, Controls: []string{"auth_jwt"}},
+			{From: "domain:mcpSvc", To: "sink:sql:db", Kind: graph.EdgeReadsWrites},
+			{From: "surface:cli:sync", To: "domain:cliSvc", Kind: graph.EdgeRoutesTo},
+			{From: "domain:cliSvc", To: "sink:tls:insecure", Kind: graph.EdgeReadsWrites},
+		},
+	}
+
+	srv, err := NewServer(Config{Graph: g, InitialMode: "security"})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	defer func() { _ = srv.Close() }()
+
+	for _, asset := range []string{"/", "/styles.css", "/app.js"} {
+		req := httptest.NewRequest(http.MethodGet, "http://"+srv.Addr()+asset, nil)
+		req.Host = srv.Addr()
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s = %d, want 200", asset, rec.Code)
+		}
+		csp := rec.Header().Get("Content-Security-Policy")
+		if !strings.Contains(csp, "script-src 'self'") || !strings.Contains(csp, "style-src 'self'") {
+			t.Fatalf("GET %s CSP missing strict script/style self: %q", asset, csp)
+		}
+	}
+
+	metaReq := httptest.NewRequest(http.MethodGet, "http://"+srv.Addr()+"/api/meta", nil)
+	metaReq.Host = srv.Addr()
+	metaReq.Header.Set("X-Shadesmar-Token", srv.Token())
+	metaRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(metaRec, metaReq)
+	if metaRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/meta = %d", metaRec.Code)
+	}
+	var meta metaResponse
+	if err := json.Unmarshal(metaRec.Body.Bytes(), &meta); err != nil {
+		t.Fatal(err)
+	}
+	if meta.InitialMode != ModeSecurity || meta.UnguardedSinkCount != 2 {
+		t.Fatalf("unexpected security meta: %#v", meta)
+	}
+
+	graphReq := httptest.NewRequest(http.MethodGet, "http://"+srv.Addr()+"/api/graph", nil)
+	graphReq.Host = srv.Addr()
+	graphReq.Header.Set("X-Shadesmar-Token", srv.Token())
+	graphRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(graphRec, graphReq)
+	if graphRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/graph = %d", graphRec.Code)
+	}
+	var respGraph graph.ArchGraph
+	if err := json.Unmarshal(graphRec.Body.Bytes(), &respGraph); err != nil {
+		t.Fatal(err)
+	}
+	if len(respGraph.Slices) != 4 {
+		t.Fatalf("len(Slices) = %d, want 4", len(respGraph.Slices))
+	}
+
+	var foundOrphan bool
+	for _, n := range respGraph.Nodes {
+		if n.ID == "sink:secret:orphan" {
+			foundOrphan = true
+			if len(n.ReverseReachableFrom) != 0 {
+				t.Fatalf("expected orphan sink ReverseReachableFrom empty, got %v", n.ReverseReachableFrom)
+			}
+		}
+	}
+	if !foundOrphan {
+		t.Fatalf("orphan sink missing from /api/graph response")
+	}
+
+	// Verify /api/blast-radius works cleanly for the orphan sink (0 entrypoints).
+	brReq := httptest.NewRequest(http.MethodGet, "http://"+srv.Addr()+"/api/blast-radius?id=sink:secret:orphan", nil)
+	brReq.Host = srv.Addr()
+	brReq.Header.Set("X-Shadesmar-Token", srv.Token())
+	brRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(brRec, brReq)
+	if brRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/blast-radius orphan = %d", brRec.Code)
+	}
+	var orphanBR graph.ReverseBlastRadius
+	if err := json.Unmarshal(brRec.Body.Bytes(), &orphanBR); err != nil {
+		t.Fatal(err)
+	}
+	if len(orphanBR.Entrypoints) != 0 || len(orphanBR.AffectedSlices) != 0 {
+		t.Fatalf("expected 0 entrypoints/slices for orphan sink, got %#v", orphanBR)
+	}
+}
