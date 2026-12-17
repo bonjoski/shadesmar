@@ -64,9 +64,16 @@ See the full walkthroughs in **[docs/use-cases/](docs/use-cases/README.md)**:
    ```bash
    shadesmar doctor --json
    ```
-2. **Launch the hardened `127.0.0.1:0` explorer in Security mode with PR Diff overlay:**
+2. **Standard Pre-PR Security Review Recipe (`diff --base origin/main` + `serve --mode security`):**
    ```bash
-   shadesmar serve --mode security --diff main --explain
+   # Gate branch regressions before opening a PR (exit 10 on new unguarded sinks or removed controls)
+   shadesmar diff --base origin/main --fail-on-unguarded
+   shadesmar diff --base origin/main --trust-tier network --fail-on-unguarded
+
+   # Launch the hardened 127.0.0.1:0 explorer directly in Security & Trust Boundaries mode with PR diff overlay
+   shadesmar serve --mode security --diff origin/main
+   # Optional: include --explain for loopback Ollama or zero-key MCP node explanations
+   shadesmar serve --mode security --diff origin/main --explain
    ```
 3. **Gate a branch/PR on unguarded paths or removed security controls (`exit 10` on regression; optionally scope with `--trust-tier`):**
    ```bash

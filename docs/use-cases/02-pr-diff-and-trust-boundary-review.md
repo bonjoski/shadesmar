@@ -42,18 +42,18 @@ flowchart TD
 
 ## 5. Step-by-Step Recipe
 
-### Step 1: Run a Human-Readable Trust-Boundary Diff
+### Step 1: Run a Standard Pre-PR Trust-Boundary Diff (`origin/main`)
 
-Compare your current working tree (or `--head <ref>`) against `main`:
+Compare your current branch / working tree (or `--head <ref>`) against `origin/main` (or `main`):
 
 ```bash
-shadesmar diff --base main
+shadesmar diff --base origin/main
 ```
 
 Compare two committed refs instead of the working tree:
 
 ```bash
-shadesmar diff --base main --head feat/auth-refactor
+shadesmar diff --base origin/main --head feat/auth-refactor
 ```
 
 ### Step 2: Gate Local Checks or CI with `--fail-on-unguarded` & `--trust-tier`
@@ -61,14 +61,14 @@ shadesmar diff --base main --head feat/auth-refactor
 Fail closed with exit code `10` (`ERR_TRUST_BOUNDARY_REGRESSION`) whenever the diff introduces new unguarded paths to privileged sinks or strips existing security controls. Combine with `--trust-tier <all|network|mcp|cli>` to isolate high-exposure `network_http`/`network_grpc` and `mcp_tool` surfaces from expected `local_cli` changes:
 
 ```bash
-# Gate all surface tiers
-shadesmar diff --base main --fail-on-unguarded
+# Gate all surface tiers against origin/main before opening a PR
+shadesmar diff --base origin/main --fail-on-unguarded
 
 # Gate only network_http and network_grpc entrypoints (ignore expected local_cli file/env ops)
-shadesmar diff --base main --trust-tier network --fail-on-unguarded
+shadesmar diff --base origin/main --trust-tier network --fail-on-unguarded
 
 # Gate zero-dep or SDK MCP tool servers separately
-shadesmar diff --base main --trust-tier mcp --fail-on-unguarded
+shadesmar diff --base origin/main --trust-tier mcp --fail-on-unguarded
 
 # Audit local_cli surface changes in JSON without failing network gates
 shadesmar diff --base main --trust-tier cli --json
@@ -83,10 +83,14 @@ shadesmar diff --help
 shadesmar diff --base main --json
 ```
 
-### Step 4: Inspect Visual PR Diff in the Interactive Explorer
+### Step 4: Inspect Visual Pre-PR Security & Diff Views in the Interactive Explorer
 
 ```bash
-shadesmar serve --diff main --mode diff
+# Open directly on the Security & Trust Boundaries posture dashboard with PR diff overlay
+shadesmar serve --mode security --diff origin/main
+
+# Or open directly in PR Diff mode
+shadesmar serve --diff origin/main --mode diff
 ```
 
 The **PR Trust Findings** sidebar lists every finding; clicking any finding selects its slice and highlights the affected node and edges on the swimlane.
