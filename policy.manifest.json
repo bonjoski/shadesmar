@@ -1,0 +1,111 @@
+{
+  "$schema": "https://bonjoski.dev/schemas/ppms-v1.json",
+  "manifest_version": "1.0",
+  "epvp_version": "1.0",
+  "tool": "shadesmar",
+  "display_name": "Shadesmar Architecture & Trust-Boundary Explorer",
+  "version": "0.3.1",
+  "description": "Local 4-layer architecture slicer, trust-boundary PR diff gate, and loopback 127.0.0.1:0 security posture explorer.",
+  "category": "observability",
+  "documentation_url": "https://github.com/bonjoski/shadesmar/blob/main/README.md",
+  "schema": {
+    "type": "object",
+    "required": [
+      "loopback_only",
+      "require_csp_headers"
+    ],
+    "additionalProperties": false,
+    "properties": {
+      "loopback_only": {
+        "type": "boolean",
+        "default": true,
+        "description": "Restrict explorer HTTP server and explain requests strictly to loopback addresses (127.0.0.1 / ::1)",
+        "merge_strategy": "fail_closed_or",
+        "ui": {
+          "widget": "checkbox",
+          "label": "Loopback Only"
+        }
+      },
+      "block_on_new_high_risk_edge": {
+        "type": "boolean",
+        "default": true,
+        "description": "Fail closed (exit 10) on shadesmar diff when new unguarded paths, removed controls, or high/critical findings appear",
+        "merge_strategy": "fail_closed_or",
+        "ui": {
+          "widget": "checkbox",
+          "label": "Block on New High-Risk Edge"
+        }
+      },
+      "max_files_per_scan": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 20000,
+        "default": 5000,
+        "description": "Maximum number of source files analyzed in a single repository extraction",
+        "merge_strategy": "min",
+        "ui": {
+          "widget": "number",
+          "label": "Max Files Per Scan"
+        }
+      },
+      "require_csp_headers": {
+        "type": "boolean",
+        "default": true,
+        "description": "Require strict Content-Security-Policy and DNS-rebinding protections on the local explorer HTTP server",
+        "merge_strategy": "fail_closed_or",
+        "ui": {
+          "widget": "checkbox",
+          "label": "Require Strict CSP Headers"
+        }
+      },
+      "denied_egress_hosts": {
+        "type": "array",
+        "items": {
+          "type": "string",
+          "pattern": "^(?:\\*|\\*\\.[A-Za-z0-9.-]{1,252}|[A-Za-z0-9.-]{1,253}|[0-9a-fA-F:]{2,64})$"
+        },
+        "default": [
+          "*"
+        ],
+        "description": "Denied outbound explain hostnames or patterns ('*' denies all non-loopback egress targets)",
+        "merge_strategy": "union",
+        "ui": {
+          "widget": "tag_list",
+          "label": "Denied Egress Hosts"
+        }
+      },
+      "allow_remote_bind": {
+        "type": "boolean",
+        "default": false,
+        "description": "Permit binding the explorer UI to non-loopback interfaces (disabled by Shadesmar's loopback-only baseline)",
+        "merge_strategy": "fail_closed_and",
+        "ui": {
+          "widget": "checkbox",
+          "label": "Allow Remote Bind"
+        }
+      }
+    }
+  },
+  "defaults": {
+    "baseline": {
+      "loopback_only": true,
+      "block_on_new_high_risk_edge": true,
+      "max_files_per_scan": 5000,
+      "require_csp_headers": true,
+      "denied_egress_hosts": [
+        "*"
+      ],
+      "allow_remote_bind": false
+    },
+    "hardened": {
+      "loopback_only": true,
+      "block_on_new_high_risk_edge": true,
+      "max_files_per_scan": 2500,
+      "require_csp_headers": true,
+      "denied_egress_hosts": [
+        "*"
+      ],
+      "allow_remote_bind": false
+    }
+  }
+}

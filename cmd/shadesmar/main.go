@@ -15,6 +15,7 @@ import (
 	"syscall"
 
 	"github.com/bonjoski/shadesmar/pkg/diff"
+	"github.com/bonjoski/shadesmar/pkg/epvp"
 	"github.com/bonjoski/shadesmar/pkg/explain"
 	"github.com/bonjoski/shadesmar/pkg/extract"
 	"github.com/bonjoski/shadesmar/pkg/extract/golang"
@@ -67,17 +68,34 @@ func runWithIO(ctx context.Context, args []string, stdin io.Reader, stdout, stde
 	sub := args[0]
 	rest := args[1:]
 
+	var activePolicy epvp.Policy
+	var policyActive bool
+	if sub != "policy" && sub != "help" && sub != "--help" && sub != "-h" {
+		var pErr error
+		activePolicy, policyActive, pErr = epvp.LoadFromEnv()
+		if pErr != nil {
+			return handleErr(&FixForwardError{
+				Code:     "ERR_POLICY_INVALID",
+				Message:  pErr.Error(),
+				Hint:     "validate policy with 'shadesmar policy validate --stdin' or unset BONJOSKI_POLICY_SHADESMAR",
+				ExitCode: exitFailClose,
+			}, stderr)
+		}
+	}
+
 	switch sub {
 	case "serve":
-		return handleErr(runServe(ctx, rest, stdout), stderr)
+		return handleErr(runServe(ctx, rest, stdout, activePolicy, policyActive), stderr)
 	case "diff":
-		return handleErr(runDiff(rest, stdout), stderr)
+		return handleErr(runDiff(rest, stdout, activePolicy, policyActive), stderr)
 	case "export":
-		return handleErr(runExport(ctx, rest, stdout), stderr)
+		return handleErr(runExport(ctx, rest, stdout, activePolicy, policyActive), stderr)
 	case "explain":
-		return handleErr(runExplain(ctx, rest, stdin, stdout), stderr)
+		return handleErr(runExplain(ctx, rest, stdin, stdout, activePolicy, policyActive), stderr)
 	case "doctor":
-		return handleErr(runDoctor(rest, stdout), stderr)
+		return handleErr(runDoctor(rest, stdout, activePolicy, policyActive), stderr)
+	case "policy":
+		return runPolicy(rest, stdin, stdout, stderr)
 	case "version", "--version", "-v":
 		fmt.Fprintf(stdout, "shadesmar v%s\n", version.Version)
 		return exitOK
@@ -122,6 +140,7 @@ Commands:
   export    Export canonical ArchGraph JSON for coppermind and dustbringer
   explain   Synthesize a node summary via loopback Ollama or zero-key MCP prepare/submit
   doctor    Verify Go toolchain, git safety, and loopback OLLAMA_HOST pinning
+  policy    Inspect PPMS v1 manifest or validate EPVP 1.0 policy (--stdin)
   version   Print shadesmar version
   help      Show this help message
 `)
@@ -166,7 +185,7 @@ func parseFlags(fs *flag.FlagSet, args []string, stdout io.Writer) (helpShown bo
 	return false, nil
 }
 
-func runServe(ctx context.Context, args []string, stdout io.Writer) error {
+func runServe(ctx context.Context, args []string, stdout io.Writer, activePolicy epvp.Policy, policyActive bool) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -201,8 +220,27 @@ func runServe(ctx context.Context, args []string, stdout io.Writer) error {
 		}
 	}
 
+	if policyActive && activePolicy.LoopbackOnly && activePolicy.AllowRemoteBind {
+		return &FixForwardError{
+			Code:     "ERR_POLICY_CONFLICT",
+			Message:  "allow_remote_bind=true conflicts with loopback_only=true in BONJOSKI_POLICY_SHADESMAR",
+			Hint:     "set allow_remote_bind=false or validate policy with 'shadesmar policy validate --stdin'",
+			ExitCode: exitFailClose,
+		}
+	}
+
 	var expSvc *explain.Service
 	if *explainFlag {
+		if policyActive {
+			if err := activePolicy.CheckEgressHost(os.Getenv("OLLAMA_HOST")); err != nil {
+				return &FixForwardError{
+					Code:     "ERR_EGRESS_DENIED",
+					Message:  err.Error(),
+					Hint:     "pin OLLAMA_HOST to an allowed loopback address",
+					ExitCode: exitFailClose,
+				}
+			}
+		}
 		prov := explain.Provider(strings.TrimSpace(*explainProvider))
 		if !prov.Valid() {
 			return &FixForwardError{
@@ -241,10 +279,12 @@ func runServe(ctx context.Context, args []string, stdout io.Writer) error {
 		delta     *diff.DeltaGraph
 		err       error
 	)
+	req := extractRequestForPolicy(activePolicy, policyActive)
 	if *diffRef != "" {
 		delta, err = diff.Analyze(ctx, diff.Options{
-			RepoPath: *repo,
-			BaseRef:  *diffRef,
+			RepoPath:       *repo,
+			BaseRef:        *diffRef,
+			ExtractRequest: req,
 		})
 		if err != nil {
 			if errors.Is(err, diff.ErrInvalidGitRef) {
@@ -264,7 +304,7 @@ func runServe(ctx context.Context, args []string, stdout io.Writer) error {
 		}
 		archGraph = delta.Graph
 	} else {
-		archGraph, err = extractGraph(ctx, *repo)
+		archGraph, err = extractGraph(ctx, *repo, req)
 		if err != nil {
 			return err
 		}
@@ -301,7 +341,7 @@ func runServe(ctx context.Context, args []string, stdout io.Writer) error {
 	return nil
 }
 
-func runDiff(args []string, stdout io.Writer) error {
+func runDiff(args []string, stdout io.Writer, activePolicy epvp.Policy, policyActive bool) error {
 	fs := newFlagSet("diff")
 	repo := fs.String("repo", ".", "path to local git repository")
 	base := fs.String("base", "", "base git ref to diff against (required)")
@@ -338,9 +378,10 @@ func runDiff(args []string, stdout io.Writer) error {
 	}
 
 	delta, err := diff.Analyze(context.Background(), diff.Options{
-		RepoPath: *repo,
-		BaseRef:  *base,
-		HeadRef:  *head,
+		RepoPath:       *repo,
+		BaseRef:        *base,
+		HeadRef:        *head,
+		ExtractRequest: extractRequestForPolicy(activePolicy, policyActive),
 	})
 	if err != nil {
 		if errors.Is(err, diff.ErrInvalidGitRef) {
@@ -358,6 +399,10 @@ func runDiff(args []string, stdout io.Writer) error {
 			ExitCode: exitFailClose,
 		}
 	}
+
+	unfilteredSummary := delta.Summary
+	policyBlocksRegression := policyActive && activePolicy.BlockOnNewHighRiskEdge &&
+		(unfilteredSummary.NewUnguardedPaths > 0 || unfilteredSummary.RemovedControlsCount > 0 || hasHighRiskFinding(delta.Findings))
 
 	if tier != graph.TrustTierAll {
 		delta, err = delta.FilterByTrustTier(tier)
@@ -378,6 +423,14 @@ func runDiff(args []string, stdout io.Writer) error {
 		printDiffSummary(stdout, delta)
 	}
 
+	if policyBlocksRegression {
+		return &FixForwardError{
+			Code:     "ERR_TRUST_BOUNDARY_REGRESSION",
+			Message:  fmt.Sprintf("detected %d new unguarded path(s), %d removed control(s), and %d finding(s)", unfilteredSummary.NewUnguardedPaths, unfilteredSummary.RemovedControlsCount, unfilteredSummary.TotalFindings),
+			Hint:     "inspect findings above or run with --json for full node/edge details",
+			ExitCode: exitFailClose,
+		}
+	}
 	if *failOnUnguarded && (delta.Summary.NewUnguardedPaths > 0 || delta.Summary.RemovedControlsCount > 0) {
 		return &FixForwardError{
 			Code:     "ERR_TRUST_BOUNDARY_REGRESSION",
@@ -387,6 +440,22 @@ func runDiff(args []string, stdout io.Writer) error {
 		}
 	}
 	return nil
+}
+
+func hasHighRiskFinding(findings []diff.TrustFinding) bool {
+	for _, f := range findings {
+		if f.Severity == diff.SeverityCritical || f.Severity == diff.SeverityHigh {
+			return true
+		}
+	}
+	return false
+}
+
+func extractRequestForPolicy(activePolicy epvp.Policy, policyActive bool) extract.Request {
+	if !policyActive || activePolicy.MaxFilesPerScan <= 0 {
+		return extract.Request{}
+	}
+	return extract.Request{MaxFiles: activePolicy.MaxFilesPerScan}
 }
 
 func printDiffSummary(w io.Writer, d *diff.DeltaGraph) {
@@ -415,7 +484,7 @@ func printDiffSummary(w io.Writer, d *diff.DeltaGraph) {
 	}
 }
 
-func extractGraph(ctx context.Context, repo string) (*graph.ArchGraph, error) {
+func extractGraph(ctx context.Context, repo string, req extract.Request) (*graph.ArchGraph, error) {
 	reg := extract.NewRegistry()
 	if err := reg.Register(golang.New()); err != nil {
 		return nil, &FixForwardError{
@@ -424,7 +493,7 @@ func extractGraph(ctx context.Context, repo string) (*graph.ArchGraph, error) {
 			ExitCode: exitFailClose,
 		}
 	}
-	g, err := reg.RunAll(ctx, repo, extract.Request{})
+	g, err := reg.RunAll(ctx, repo, req)
 	if err != nil {
 		return nil, &FixForwardError{
 			Code:     "ERR_EXTRACT_FAILED",
@@ -449,7 +518,7 @@ func hasWarningPrefix(warnings []string, prefix string) bool {
 	return false
 }
 
-func runExport(ctx context.Context, args []string, stdout io.Writer) error {
+func runExport(ctx context.Context, args []string, stdout io.Writer, activePolicy epvp.Policy, policyActive bool) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -477,7 +546,7 @@ func runExport(ctx context.Context, args []string, stdout io.Writer) error {
 		}
 	}
 
-	g, err := extractGraph(ctx, *repo)
+	g, err := extractGraph(ctx, *repo, extractRequestForPolicy(activePolicy, policyActive))
 	if err != nil {
 		return err
 	}
@@ -497,7 +566,7 @@ func runExport(ctx context.Context, args []string, stdout io.Writer) error {
 	return writeJSON(stdout, g)
 }
 
-func runExplain(ctx context.Context, args []string, stdin io.Reader, stdout io.Writer) error {
+func runExplain(ctx context.Context, args []string, stdin io.Reader, stdout io.Writer, activePolicy epvp.Policy, policyActive bool) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -518,6 +587,17 @@ func runExplain(ctx context.Context, args []string, stdin io.Reader, stdout io.W
 		return err
 	} else if helpShown {
 		return nil
+	}
+
+	if policyActive {
+		if err := activePolicy.CheckEgressHost(os.Getenv("OLLAMA_HOST")); err != nil {
+			return &FixForwardError{
+				Code:     "ERR_EGRESS_DENIED",
+				Message:  err.Error(),
+				Hint:     "pin OLLAMA_HOST to an allowed loopback address",
+				ExitCode: exitFailClose,
+			}
+		}
 	}
 
 	if *submit != "" {
@@ -563,7 +643,7 @@ func runExplain(ctx context.Context, args []string, stdin io.Reader, stdout io.W
 					ExitCode: exitUsage,
 				}
 			}
-			g, err := extractGraph(ctx, *repo)
+			g, err := extractGraph(ctx, *repo, extractRequestForPolicy(activePolicy, policyActive))
 			if err != nil {
 				return err
 			}
@@ -634,7 +714,7 @@ func runExplain(ctx context.Context, args []string, stdin io.Reader, stdout io.W
 		return mapExplainErr(err)
 	}
 
-	g, err := extractGraph(ctx, *repo)
+	g, err := extractGraph(ctx, *repo, extractRequestForPolicy(activePolicy, policyActive))
 	if err != nil {
 		return err
 	}
@@ -771,13 +851,32 @@ type doctorReport struct {
 	Status     string `json:"status"`
 }
 
-func runDoctor(args []string, stdout io.Writer) error {
+func runDoctor(args []string, stdout io.Writer, activePolicy epvp.Policy, policyActive bool) error {
 	fs := newFlagSet("doctor")
 	asJSON := fs.Bool("json", false, "emit JSON report")
 	if helpShown, err := parseFlags(fs, args, stdout); err != nil {
 		return err
 	} else if helpShown {
 		return nil
+	}
+
+	if policyActive {
+		if activePolicy.LoopbackOnly && activePolicy.AllowRemoteBind {
+			return &FixForwardError{
+				Code:     "ERR_POLICY_CONFLICT",
+				Message:  "allow_remote_bind=true conflicts with loopback_only=true in BONJOSKI_POLICY_SHADESMAR",
+				Hint:     "set allow_remote_bind=false or validate policy with 'shadesmar policy validate --stdin'",
+				ExitCode: exitFailClose,
+			}
+		}
+		if err := activePolicy.CheckEgressHost(os.Getenv("OLLAMA_HOST")); err != nil {
+			return &FixForwardError{
+				Code:     "ERR_EGRESS_DENIED",
+				Message:  err.Error(),
+				Hint:     "pin OLLAMA_HOST to an allowed loopback address",
+				ExitCode: exitFailClose,
+			}
+		}
 	}
 
 	ollamaHost, err := validateOllamaHost(os.Getenv("OLLAMA_HOST"))

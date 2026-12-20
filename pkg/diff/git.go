@@ -547,6 +547,7 @@ func (gr *gitRepo) materializeGitTree(ctx context.Context, commitSHA string, req
 	seenFoldPaths := make(map[string]string)
 	seenFoldDirs := make(map[string]string)
 	var totalBytes int64
+	goFiles := 0
 	batchCeiling := max(maxFileBytes, int64(graph.MaxConfigBytes))
 
 	for _, ent := range entries {
@@ -565,6 +566,12 @@ func (gr *gitRepo) materializeGitTree(ctx context.Context, commitSHA string, req
 		if hasCaseCollision(ent.Path, seenFoldPaths, seenFoldDirs) {
 			warnings = append(warnings, fmt.Sprintf("snapshot: skipped case-colliding path %s", ent.Path))
 			continue
+		}
+		if strings.HasSuffix(ent.Path, ".go") {
+			if req.MaxFiles > 0 && goFiles >= req.MaxFiles {
+				return "", warnings, cleanup, fmt.Errorf("%w (%d)", extract.ErrMaxFilesExceeded, req.MaxFiles)
+			}
+			goFiles++
 		}
 		if len(selected) >= MaxSnapshotFiles {
 			warnings = append(warnings, fmt.Sprintf("snapshot: file limit reached (%d); truncating remaining files", MaxSnapshotFiles))

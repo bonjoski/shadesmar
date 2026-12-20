@@ -2,6 +2,7 @@ package extract
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -12,9 +13,13 @@ import (
 	"github.com/bonjoski/shadesmar/pkg/graph"
 )
 
+// ErrMaxFilesExceeded is returned when repository extraction exceeds Request.MaxFiles.
+var ErrMaxFilesExceeded = errors.New("extract: max_files_per_scan limit exceeded")
+
 // Request configures bounded, read-only repository extraction.
 type Request struct {
 	MaxFileBytes int64
+	MaxFiles     int
 	IncludeTests bool
 	ConfigPath   string
 }

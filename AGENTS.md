@@ -18,6 +18,7 @@
 - `export`: Emit canonical `shadesmar.graph.v1` JSON (`--trust-tier`, `--json`, `--compact`).
 - `explain`: Synthesize `<untrusted_artifact>`-fenced node summary via loopback Ollama or zero-key MCP (`--node`, `--prepare`, `--bundle`, `--submit`).
 - `doctor`: Verify Go toolchain, git availability, and loopback `OLLAMA_HOST` pinning.
+- `policy`: Emit PPMS v1 `policy.manifest.json` (`manifest`) or validate EPVP 1.0 envelopes (`validate --stdin`).
 
 ## Commands
 

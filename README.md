@@ -109,6 +109,7 @@ Parsed strictly from repository root inside `os.OpenRoot` (`<= 256 KiB`, `KnownF
 | **Untrusted Repo Safety** | `GOPACKAGESDRIVER=off`, `CGO_ENABLED=0`, `GOTOOLCHAIN=local`, zero `go generate`/`go test` execution, bounded AST-only `cgo_degraded:<pkg>` fallback for CGo packages (plus `no_go_packages` diagnostics on non-Go repos), and `git -c core.fsmonitor=false -c core.hooksPath=/dev/null -c protocol.ext.allow=never` + driver neutralization. |
 | **Hardened Local Web UI** | Binds `127.0.0.1:0`, 256-bit CSPRNG token on `/api/*`, strict `Host`/`Origin`/`Sec-Fetch-Site` DNS-rebinding guard, strict CSP (`script-src 'self'; style-src 'self'`), and `textContent` / SVG DOM rendering (zero `innerHTML`, zero inline styles). |
 | **Loopback-Pinned `--explain`** | Rejects non-loopback `OLLAMA_HOST` (`exit 10`), disables proxies/redirects, fences untrusted data in `<untrusted_artifact>`, and issues single-use HMAC tickets. |
+| **Policy Enforcement (`EPVP 1.0`)** | Embeds [`policy.manifest.json`](policy.manifest.json) (`shadesmar policy manifest`), validates `shadesmar policy validate --stdin`, and enforces `BONJOSKI_POLICY_SHADESMAR` fail-closed at startup. |
 
 ## License
 

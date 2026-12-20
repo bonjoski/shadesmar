@@ -196,6 +196,10 @@ func collectGoFiles(ctx context.Context, root *os.Root, req extract.Request, cfg
 			return nil
 		}
 
+		if req.MaxFiles > 0 && len(allowed) >= req.MaxFiles {
+			return fmt.Errorf("%w (%d)", extract.ErrMaxFilesExceeded, req.MaxFiles)
+		}
+
 		allowed[rel] = true
 		return nil
 	})
