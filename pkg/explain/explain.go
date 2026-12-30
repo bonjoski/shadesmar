@@ -20,6 +20,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/bonjoski/kit/safehttp"
 	"github.com/bonjoski/shadesmar/pkg/graph"
 )
 
@@ -678,12 +679,12 @@ func (s *Service) callOllama(ctx context.Context, bundle PromptBundle) (*Explana
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	rawBody, err := io.ReadAll(io.LimitReader(resp.Body, MaxResponseBytes+1))
+	rawBody, err := safehttp.ReadBounded(resp.Body, MaxResponseBytes)
 	if err != nil {
+		if errors.Is(err, safehttp.ErrBodyTooLarge) {
+			return nil, fmt.Errorf("ollama response exceeded %d bytes", MaxResponseBytes)
+		}
 		return nil, fmt.Errorf("read ollama response: %w", err)
-	}
-	if len(rawBody) > MaxResponseBytes {
-		return nil, fmt.Errorf("ollama response exceeded %d bytes", MaxResponseBytes)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("ollama returned HTTP %d: %s", resp.StatusCode, SanitizeText(string(rawBody), 256))

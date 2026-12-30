@@ -317,3 +317,55 @@ func FuzzValidateBytes(f *testing.F) {
 		}
 	})
 }
+
+func TestEPVP_KitHardenedInvariants(t *testing.T) {
+	secretKey := "SECRET_POLICY_KEY_9982"
+	resp := ValidateReader(strings.NewReader(`{"protocol_version":"1.0","tool":"shadesmar","policy":{"loopback_only":true,"require_csp_headers":true,"` + secretKey + `":true}}`))
+	if resp.Valid || len(resp.Errors) == 0 {
+		t.Fatalf("expected invalid response for unknown key, got %+v", resp)
+	}
+	if resp.Errors[0].Field != "<unknown>" || strings.Contains(resp.Errors[0].Message, secretKey) {
+		t.Fatalf("unknown key not redacted properly: %+v", resp.Errors[0])
+	}
+
+	resp = ValidateReader(strings.NewReader(`{"protocol_version":"1.0","tool":"shadesmar","policy":{"loopback_only":true,"require_csp_headers":true,"denied_egress_hosts":["example.\u200bcom"]}}`))
+	if resp.Valid {
+		t.Fatalf("expected Unicode Cf character to be rejected")
+	}
+
+	resp = ValidateReader(strings.NewReader(`{"protocol_version":"1.0","tool":"shadesmar","policy":{"loopback_only":true,"LOOPBACK_ONLY":false,"require_csp_headers":true}}`))
+	if resp.Valid {
+		t.Fatalf("expected case-folded duplicate key to be rejected")
+	}
+}
+
+func TestPolicy_CheckEgressHostCanonicalizesIPv6(t *testing.T) {
+	pol := DefaultPolicy()
+	pol.DeniedEgressHosts = []string{"0:0:0:0:0:0:0:1"}
+	if err := pol.CheckEgressHost("http://[::1]:11434"); !errors.Is(err, ErrEgressDenied) {
+		t.Fatalf("expected ErrEgressDenied when non-canonical ::1 is denied, got %v", err)
+	}
+	pol.DeniedEgressHosts = []string{"::ffff:7f00:1"}
+	if err := pol.CheckEgressHost("http://127.0.0.1:11434"); !errors.Is(err, ErrEgressDenied) {
+		t.Fatalf("expected ErrEgressDenied when IPv4-mapped loopback is denied, got %v", err)
+	}
+	pol.DeniedEgressHosts = []string{"localhost."}
+	if err := pol.CheckEgressHost("http://localhost:11434"); !errors.Is(err, ErrEgressDenied) {
+		t.Fatalf("expected ErrEgressDenied when trailing-dot localhost is denied, got %v", err)
+	}
+}
+
+func TestValidate_CapsDomainValidationErrors(t *testing.T) {
+	items := make([]string, 256)
+	for i := range items {
+		items[i] = `":::"`
+	}
+	payload := `{"protocol_version":"1.0","tool":"shadesmar","policy":{"loopback_only":true,"require_csp_headers":true,"denied_egress_hosts":[` + strings.Join(items, ",") + `]}}`
+	resp := ValidateReader(strings.NewReader(payload))
+	if resp.Valid {
+		t.Fatal("expected invalid response")
+	}
+	if len(resp.Errors) > 64 {
+		t.Fatalf("expected error count capped at 64, got %d", len(resp.Errors))
+	}
+}

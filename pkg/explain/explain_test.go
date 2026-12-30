@@ -239,7 +239,7 @@ func runHandler(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		_ = json.NewEncoder(w).Encode(ollamaGenerateResponse{
-			Model: "gemma4",
+			Model:    "gemma4",
 			Response: `{"summary":"Invokes os/exec.Command without authentication middleware.","security_posture":"unguarded","trust_boundary_notes":["Reachable from POST /exec with no auth control."],"recommended_controls":["RequireAuth","allowlist binary"]}`,
 		})
 	}))
@@ -450,4 +450,15 @@ func FuzzParseEvalResponse(f *testing.F) {
 			t.Fatalf("parseEvalResponse leaked NUL byte in summary")
 		}
 	})
+}
+
+func TestLoopbackHTTPClientPreservesResponseHeaderTimeout(t *testing.T) {
+	client := NewLoopbackHTTPClient(30 * time.Second)
+	tr, ok := client.Transport.(*http.Transport)
+	if !ok || tr == nil {
+		t.Fatal("expected *http.Transport")
+	}
+	if tr.ResponseHeaderTimeout != 30*time.Second {
+		t.Fatalf("ResponseHeaderTimeout = %v, want 30s", tr.ResponseHeaderTimeout)
+	}
 }

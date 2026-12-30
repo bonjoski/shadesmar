@@ -10,6 +10,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/bonjoski/kit/safehttp"
 )
 
 const DefaultOllamaHost = "http://127.0.0.1:11434"
@@ -63,59 +65,69 @@ func ValidateOllamaHost(raw string) (string, error) {
 	return u.String(), nil
 }
 
-// NewLoopbackHTTPClient returns an HTTP client that bypasses environment proxies,
-// refuses redirects, and verifies pre-dial that every resolved IP is strictly 127.0.0.1 or ::1.
+// NewLoopbackHTTPClient returns an HTTP client built via bonjoski/kit/safehttp that bypasses
+// environment proxies, refuses redirects with ErrRedirectBlocked, and verifies pre-dial that
+// every resolved IP is strictly 127.0.0.1 or ::1.
 func NewLoopbackHTTPClient(timeout time.Duration) *http.Client {
 	if timeout <= 0 {
 		timeout = 30 * time.Second
 	}
-	dialer := &net.Dialer{
-		Timeout:   5 * time.Second,
-		KeepAlive: 30 * time.Second,
+	client, err := safehttp.NewLoopbackClientWithOptions(
+		safehttp.WithTimeout(timeout),
+		safehttp.WithDialTimeout(5*time.Second),
+		safehttp.WithResponseHeaderTimeout(timeout),
+	)
+	if err != nil {
+		client = safehttp.NewLoopbackClient(timeout)
 	}
-
-	tr := &http.Transport{
-		Proxy: nil,
-		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			host, port, err := net.SplitHostPort(addr)
-			if err != nil {
-				return nil, fmt.Errorf("%w: invalid dial target %q: %v", ErrNonLoopbackOllama, addr, err)
+	if tr, ok := client.Transport.(*http.Transport); ok && tr != nil {
+		tr.ForceAttemptHTTP2 = false
+		tr.MaxIdleConns = 4
+		tr.IdleConnTimeout = 30 * time.Second
+		tr.TLSHandshakeTimeout = 5 * time.Second
+		tr.ExpectContinueTimeout = 1 * time.Second
+		baseDial := tr.DialContext
+		wrapLoopbackDialErr := func(dErr error) error {
+			if dErr != nil && (errors.Is(dErr, safehttp.ErrNonLoopback) || errors.Is(dErr, safehttp.ErrBlockedIP)) {
+				return fmt.Errorf("%w: %w", ErrNonLoopbackOllama, dErr)
+			}
+			return dErr
+		}
+		tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			host, port, splitErr := net.SplitHostPort(addr)
+			if splitErr != nil {
+				return nil, fmt.Errorf("%w: invalid dial target %q: %w", ErrNonLoopbackOllama, addr, splitErr)
 			}
 			if ip := net.ParseIP(host); ip != nil {
 				if !isStrictLoopbackIP(ip) {
 					return nil, fmt.Errorf("%w: dial IP %s is not 127.0.0.1 or ::1", ErrNonLoopbackOllama, ip.String())
 				}
-				return dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+				conn, dErr := baseDial(ctx, network, net.JoinHostPort(ip.String(), port))
+				return conn, wrapLoopbackDialErr(dErr)
 			}
 			if !strings.EqualFold(host, "localhost") {
 				return nil, fmt.Errorf("%w: hostname %q is not localhost", ErrNonLoopbackOllama, host)
 			}
-
-			ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
-			if err != nil || len(ips) == 0 {
-				return nil, fmt.Errorf("%w: resolve %q failed: %v", ErrNonLoopbackOllama, host, err)
+			ips, resErr := net.DefaultResolver.LookupIPAddr(ctx, host)
+			if resErr != nil {
+				return nil, fmt.Errorf("%w: resolve %q failed: %w", ErrNonLoopbackOllama, host, resErr)
+			}
+			if len(ips) == 0 {
+				return nil, fmt.Errorf("%w: resolve %q returned no addresses", ErrNonLoopbackOllama, host)
 			}
 			for _, resolved := range ips {
 				if !isStrictLoopbackIP(resolved.IP) {
 					return nil, fmt.Errorf("%w: %q resolved to non-loopback IP %s", ErrNonLoopbackOllama, host, resolved.IP.String())
 				}
 			}
-			return dialer.DialContext(ctx, network, net.JoinHostPort(ips[0].IP.String(), port))
-		},
-		ForceAttemptHTTP2:     false,
-		MaxIdleConns:          4,
-		IdleConnTimeout:       30 * time.Second,
-		TLSHandshakeTimeout:   5 * time.Second,
-		ExpectContinueTimeout: 1 * time.Second,
+			conn, dErr := baseDial(ctx, network, net.JoinHostPort(ips[0].IP.String(), port))
+			return conn, wrapLoopbackDialErr(dErr)
+		}
 	}
-
-	return &http.Client{
-		Timeout:   timeout,
-		Transport: tr,
-		CheckRedirect: func(*http.Request, []*http.Request) error {
-			return ErrRedirectBlocked
-		},
+	client.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return ErrRedirectBlocked
 	}
+	return client
 }
 
 func isStrictLoopbackIP(ip net.IP) bool {

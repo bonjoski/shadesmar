@@ -392,6 +392,19 @@ func runExec(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func TestFixForwardError_SanitizesTerminalControls(t *testing.T) {
+	ff := &FixForwardError{
+		Code:     "ERR\x1b[31m_BAD",
+		Message:  "bad\nline\u202eoverride\x1b]0;pwn\x07",
+		Hint:     "try\tthis\x00now",
+		ExitCode: exitFailClose,
+	}
+	got := ff.Error()
+	if strings.ContainsAny(got, "\x1b\x07\x00\n\t\u202e") {
+		t.Fatalf("FixForwardError.Error() leaked control/bidi sequence: %q", got)
+	}
+}
+
 func TestCLIExplainPrepareSubmitAndOllama(t *testing.T) {
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module example.com/expcli\n\ngo 1.27.5\n"), 0o644); err != nil {
