@@ -92,7 +92,7 @@ func runWithIO(ctx context.Context, args []string, stdin io.Reader, stdout, stde
 	case "serve":
 		return handleErr(runServe(ctx, rest, stdout, activePolicy, policyActive), stderr)
 	case "diff":
-		return handleErr(runDiff(rest, stdout, activePolicy, policyActive), stderr)
+		return handleErr(runDiff(ctx, rest, stdout, activePolicy, policyActive), stderr)
 	case "export":
 		return handleErr(runExport(ctx, rest, stdout, activePolicy, policyActive), stderr)
 	case "explain":
@@ -346,7 +346,7 @@ func runServe(ctx context.Context, args []string, stdout io.Writer, activePolicy
 	return nil
 }
 
-func runDiff(args []string, stdout io.Writer, activePolicy epvp.Policy, policyActive bool) error {
+func runDiff(ctx context.Context, args []string, stdout io.Writer, activePolicy epvp.Policy, policyActive bool) error {
 	fs := newFlagSet("diff")
 	repo := fs.String("repo", ".", "path to local git repository")
 	base := fs.String("base", "", "base git ref to diff against (required)")
@@ -382,7 +382,7 @@ func runDiff(args []string, stdout io.Writer, activePolicy epvp.Policy, policyAc
 		}
 	}
 
-	delta, err := diff.Analyze(context.Background(), diff.Options{
+	delta, err := diff.Analyze(ctx, diff.Options{
 		RepoPath:       *repo,
 		BaseRef:        *base,
 		HeadRef:        *head,
