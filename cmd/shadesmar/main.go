@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/bonjoski/kit/ux"
 	"github.com/bonjoski/shadesmar/pkg/diff"
@@ -97,7 +98,7 @@ func runWithIO(ctx context.Context, args []string, stdin io.Reader, stdout, stde
 	case "explain":
 		return handleErr(runExplain(ctx, rest, stdin, stdout, activePolicy, policyActive), stderr)
 	case "doctor":
-		return handleErr(runDoctor(rest, stdout, activePolicy, policyActive), stderr)
+		return handleErr(runDoctor(ctx, rest, stdout, activePolicy, policyActive), stderr)
 	case "policy":
 		return runPolicy(rest, stdin, stdout, stderr)
 	case "version", "--version", "-v":
@@ -855,7 +856,7 @@ type doctorReport struct {
 	Status     string `json:"status"`
 }
 
-func runDoctor(args []string, stdout io.Writer, activePolicy epvp.Policy, policyActive bool) error {
+func runDoctor(ctx context.Context, args []string, stdout io.Writer, activePolicy epvp.Policy, policyActive bool) error {
 	fs := newFlagSet("doctor")
 	asJSON := fs.Bool("json", false, "emit JSON report")
 	if helpShown, err := parseFlags(fs, args, stdout); err != nil {
@@ -888,7 +889,7 @@ func runDoctor(args []string, stdout io.Writer, activePolicy epvp.Policy, policy
 		return err
 	}
 
-	goVer, err := probeToolVersion("go", "version")
+	goVer, err := probeToolVersion(ctx, "go", "version")
 	if err != nil {
 		return &FixForwardError{
 			Code:     "ERR_GO_UNAVAILABLE",
@@ -898,7 +899,7 @@ func runDoctor(args []string, stdout io.Writer, activePolicy epvp.Policy, policy
 		}
 	}
 
-	gitVer, err := probeToolVersion("git", "--version")
+	gitVer, err := probeToolVersion(ctx, "git", "--version")
 	if err != nil {
 		return &FixForwardError{
 			Code:     "ERR_GIT_UNAVAILABLE",
@@ -925,8 +926,22 @@ func runDoctor(args []string, stdout io.Writer, activePolicy epvp.Policy, policy
 	return nil
 }
 
-func probeToolVersion(name string, arg string) (string, error) {
-	out, err := exec.Command(name, arg).CombinedOutput()
+func probeToolVersion(ctx context.Context, name string, arg string) (string, error) {
+	probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	// #nosec G204 -- probeToolVersion is only called with fixed tool names ("go", "git")
+	cmd := exec.CommandContext(probeCtx, name, arg)
+	cmd.Cancel = func() error {
+		if cmd.Process == nil {
+			return nil
+		}
+		if err := cmd.Process.Signal(syscall.SIGTERM); err != nil && !errors.Is(err, os.ErrProcessDone) {
+			return cmd.Process.Kill()
+		}
+		return nil
+	}
+	cmd.WaitDelay = 3 * time.Second
+	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return "", err
 	}
