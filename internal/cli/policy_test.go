@@ -1,4 +1,4 @@
-package main
+package cli
 
 import (
 	"bytes"
@@ -16,8 +16,8 @@ import (
 func TestCLI_PolicyManifestAndValidate(t *testing.T) {
 	t.Run("manifest emits valid PPMS v1 JSON", func(t *testing.T) {
 		var stdout, stderr bytes.Buffer
-		code := runWithIO(context.Background(), []string{"policy", "manifest", "--json"}, nil, &stdout, &stderr)
-		if code != exitOK {
+		code := Run(context.Background(), []string{"policy", "manifest", "--json"}, nil, &stdout, &stderr)
+		if code != ExitOK {
 			t.Fatalf("expected exit 0, got %d (stderr=%s)", code, stderr.String())
 		}
 		var doc map[string]any
@@ -32,8 +32,8 @@ func TestCLI_PolicyManifestAndValidate(t *testing.T) {
 	t.Run("validate accepts valid stdin payload", func(t *testing.T) {
 		var stdout, stderr bytes.Buffer
 		in := strings.NewReader(`{"protocol_version":"1.0","tool":"shadesmar","policy":{"loopback_only":true,"require_csp_headers":true,"max_files_per_scan":500}}`)
-		code := runWithIO(context.Background(), []string{"policy", "validate", "--stdin"}, in, &stdout, &stderr)
-		if code != exitOK {
+		code := Run(context.Background(), []string{"policy", "validate", "--stdin"}, in, &stdout, &stderr)
+		if code != ExitOK {
 			t.Fatalf("expected exit 0, got %d (stdout=%s stderr=%s)", code, stdout.String(), stderr.String())
 		}
 		var resp epvp.Response
@@ -45,7 +45,7 @@ func TestCLI_PolicyManifestAndValidate(t *testing.T) {
 	t.Run("validate fails closed on invalid policy", func(t *testing.T) {
 		var stdout, stderr bytes.Buffer
 		in := strings.NewReader(`{"protocol_version":"1.0","tool":"shadesmar","policy":{"loopback_only":true,"require_csp_headers":true,"max_files_per_scan":999999}}`)
-		code := runWithIO(context.Background(), []string{"policy", "validate", "--stdin"}, in, &stdout, &stderr)
+		code := Run(context.Background(), []string{"policy", "validate", "--stdin"}, in, &stdout, &stderr)
 		if code != exitPolicyInvalid {
 			t.Fatalf("expected exit 1, got %d", code)
 		}
@@ -57,8 +57,8 @@ func TestCLI_PolicyManifestAndValidate(t *testing.T) {
 
 	t.Run("validate rejects missing --stdin or positional argv smuggling", func(t *testing.T) {
 		var stdout, stderr bytes.Buffer
-		code := runWithIO(context.Background(), []string{"policy", "validate", `{"policy":{}}`}, strings.NewReader(""), &stdout, &stderr)
-		if code != exitUsage {
+		code := Run(context.Background(), []string{"policy", "validate", `{"policy":{}}`}, strings.NewReader(""), &stdout, &stderr)
+		if code != ExitUsage {
 			t.Fatalf("expected exit 2 (usage), got %d", code)
 		}
 	})
@@ -68,9 +68,9 @@ func TestCLI_StartupPolicyFailClosedAndEnforcement(t *testing.T) {
 	t.Run("malformed BONJOSKI_POLICY_SHADESMAR fails closed at startup", func(t *testing.T) {
 		t.Setenv("BONJOSKI_POLICY_SHADESMAR", `{"loopback_only":true,"require_csp_headers":true,"evil":1}`)
 		var stdout, stderr bytes.Buffer
-		code := runWithIO(context.Background(), []string{"doctor", "--json"}, nil, &stdout, &stderr)
-		if code != exitFailClose {
-			t.Fatalf("expected exitFailClose (%d), got %d (stderr=%q)", exitFailClose, code, stderr.String())
+		code := Run(context.Background(), []string{"doctor", "--json"}, nil, &stdout, &stderr)
+		if code != ExitFailClose {
+			t.Fatalf("expected ExitFailClose (%d), got %d (stderr=%q)", ExitFailClose, code, stderr.String())
 		}
 		if !strings.Contains(stderr.String(), "ERR_POLICY_INVALID") {
 			t.Fatalf("expected ERR_POLICY_INVALID, got %q", stderr.String())
@@ -80,9 +80,9 @@ func TestCLI_StartupPolicyFailClosedAndEnforcement(t *testing.T) {
 	t.Run("oversized BONJOSKI_POLICY_SHADESMAR fails closed at startup", func(t *testing.T) {
 		t.Setenv("BONJOSKI_POLICY_SHADESMAR", strings.Repeat("a", epvp.MaxEnvPolicyBytes+16))
 		var stdout, stderr bytes.Buffer
-		code := runWithIO(context.Background(), []string{"version"}, nil, &stdout, &stderr)
-		if code != exitFailClose {
-			t.Fatalf("expected exitFailClose (%d), got %d (stderr=%q)", exitFailClose, code, stderr.String())
+		code := Run(context.Background(), []string{"version"}, nil, &stdout, &stderr)
+		if code != ExitFailClose {
+			t.Fatalf("expected ExitFailClose (%d), got %d (stderr=%q)", ExitFailClose, code, stderr.String())
 		}
 	})
 
@@ -94,8 +94,8 @@ func TestCLI_StartupPolicyFailClosedAndEnforcement(t *testing.T) {
 
 		t.Setenv("BONJOSKI_POLICY_SHADESMAR", `{"loopback_only":true,"require_csp_headers":true,"max_files_per_scan":1}`)
 		var stdout, stderr bytes.Buffer
-		code := runWithIO(context.Background(), []string{"export", "--repo", dir, "--json"}, nil, &stdout, &stderr)
-		if code != exitFailClose || !strings.Contains(stderr.String(), "max_files_per_scan") {
+		code := Run(context.Background(), []string{"export", "--repo", dir, "--json"}, nil, &stdout, &stderr)
+		if code != ExitFailClose || !strings.Contains(stderr.String(), "max_files_per_scan") {
 			t.Fatalf("expected max_files_per_scan failure, got code=%d stderr=%q", code, stderr.String())
 		}
 	})
@@ -104,8 +104,8 @@ func TestCLI_StartupPolicyFailClosedAndEnforcement(t *testing.T) {
 		t.Setenv("OLLAMA_HOST", "http://localhost:11434")
 		t.Setenv("BONJOSKI_POLICY_SHADESMAR", `{"loopback_only":true,"require_csp_headers":true,"denied_egress_hosts":["*","localhost"]}`)
 		var stdout, stderr bytes.Buffer
-		code := runWithIO(context.Background(), []string{"doctor", "--json"}, nil, &stdout, &stderr)
-		if code != exitFailClose || !strings.Contains(stderr.String(), "ERR_EGRESS_DENIED") {
+		code := Run(context.Background(), []string{"doctor", "--json"}, nil, &stdout, &stderr)
+		if code != ExitFailClose || !strings.Contains(stderr.String(), "ERR_EGRESS_DENIED") {
 			t.Fatalf("expected ERR_EGRESS_DENIED, got code=%d stderr=%q", code, stderr.String())
 		}
 
@@ -113,8 +113,8 @@ func TestCLI_StartupPolicyFailClosedAndEnforcement(t *testing.T) {
 		t.Setenv("BONJOSKI_POLICY_SHADESMAR", `{"loopback_only":true,"require_csp_headers":true,"allow_remote_bind":true}`)
 		stdout.Reset()
 		stderr.Reset()
-		code = runWithIO(context.Background(), []string{"doctor", "--json"}, nil, &stdout, &stderr)
-		if code != exitFailClose || !strings.Contains(stderr.String(), "ERR_POLICY_CONFLICT") {
+		code = Run(context.Background(), []string{"doctor", "--json"}, nil, &stdout, &stderr)
+		if code != ExitFailClose || !strings.Contains(stderr.String(), "ERR_POLICY_CONFLICT") {
 			t.Fatalf("expected ERR_POLICY_CONFLICT, got code=%d stderr=%q", code, stderr.String())
 		}
 	})
@@ -155,16 +155,16 @@ func execHandler(w http.ResponseWriter, r *http.Request) {
 
 		t.Setenv("BONJOSKI_POLICY_SHADESMAR", `{"loopback_only":true,"require_csp_headers":true,"block_on_new_high_risk_edge":true}`)
 		var stdout, stderr bytes.Buffer
-		code := runWithIO(context.Background(), []string{"diff", "--repo", dir, "--base", "main", "--json"}, nil, &stdout, &stderr)
-		if code != exitFailClose || !strings.Contains(stderr.String(), "ERR_TRUST_BOUNDARY_REGRESSION") {
-			t.Fatalf("expected ERR_TRUST_BOUNDARY_REGRESSION exit %d, got code=%d stderr=%q", exitFailClose, code, stderr.String())
+		code := Run(context.Background(), []string{"diff", "--repo", dir, "--base", "main", "--json"}, nil, &stdout, &stderr)
+		if code != ExitFailClose || !strings.Contains(stderr.String(), "ERR_TRUST_BOUNDARY_REGRESSION") {
+			t.Fatalf("expected ERR_TRUST_BOUNDARY_REGRESSION exit %d, got code=%d stderr=%q", ExitFailClose, code, stderr.String())
 		}
 
 		// --trust-tier mcp must NOT bypass block_on_new_high_risk_edge=true on network_http regressions.
 		stdout.Reset()
 		stderr.Reset()
-		code = runWithIO(context.Background(), []string{"diff", "--repo", dir, "--base", "main", "--trust-tier", "mcp", "--json"}, nil, &stdout, &stderr)
-		if code != exitFailClose || !strings.Contains(stderr.String(), "ERR_TRUST_BOUNDARY_REGRESSION") {
+		code = Run(context.Background(), []string{"diff", "--repo", dir, "--base", "main", "--trust-tier", "mcp", "--json"}, nil, &stdout, &stderr)
+		if code != ExitFailClose || !strings.Contains(stderr.String(), "ERR_TRUST_BOUNDARY_REGRESSION") {
 			t.Fatalf("expected ERR_TRUST_BOUNDARY_REGRESSION even with --trust-tier mcp, got code=%d stderr=%q", code, stderr.String())
 		}
 	})
@@ -189,8 +189,8 @@ func execHandler(w http.ResponseWriter, r *http.Request) {
 
 		t.Setenv("BONJOSKI_POLICY_SHADESMAR", `{"loopback_only":true,"require_csp_headers":true,"max_files_per_scan":1}`)
 		var stdout, stderr bytes.Buffer
-		code := runWithIO(context.Background(), []string{"diff", "--repo", dir, "--base", "main", "--json"}, nil, &stdout, &stderr)
-		if code != exitFailClose || !strings.Contains(stderr.String(), "max_files_per_scan") {
+		code := Run(context.Background(), []string{"diff", "--repo", dir, "--base", "main", "--json"}, nil, &stdout, &stderr)
+		if code != ExitFailClose || !strings.Contains(stderr.String(), "max_files_per_scan") {
 			t.Fatalf("expected max_files_per_scan failure in diff, got code=%d stderr=%q", code, stderr.String())
 		}
 	})

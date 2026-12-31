@@ -1,4 +1,4 @@
-package main
+package cli
 
 import (
 	"encoding/json"
@@ -21,24 +21,26 @@ Subcommands:
   validate --stdin       Validate an EPVP 1.0 policy envelope piped on stdin`
 
 	if len(args) == 0 {
-		fmt.Fprintln(stdout, usage)
-		return exitUsage
+		_, _ = fmt.Fprintln(stdout, usage)
+		return ExitUsage
 	}
 
-	switch args[0] {
+	// #nosec G602 -- len(args) > 0 checked above
+	sub, rest := args[0], args[1:]
+	switch sub {
 	case "help", "--help", "-h":
-		fmt.Fprintln(stdout, usage)
-		return exitOK
+		_, _ = fmt.Fprintln(stdout, usage)
+		return ExitOK
 	case "manifest":
-		return handleErr(runPolicyManifest(args[1:], stdout), stderr)
+		return handleErr(runPolicyManifest(rest, stdout), stderr)
 	case "validate":
-		return runPolicyValidate(args[1:], stdin, stdout, stderr)
+		return runPolicyValidate(rest, stdin, stdout, stderr)
 	default:
 		return handleErr(&FixForwardError{
 			Code:     "ERR_UNKNOWN_POLICY_COMMAND",
-			Message:  fmt.Sprintf("unknown policy subcommand %q", args[0]),
+			Message:  fmt.Sprintf("unknown policy subcommand %q", sub),
 			Hint:     "run 'shadesmar policy help'",
-			ExitCode: exitUsage,
+			ExitCode: ExitUsage,
 		}, stderr)
 	}
 }
@@ -56,7 +58,7 @@ func runPolicyManifest(args []string, stdout io.Writer) error {
 			Code:     "ERR_UNSUPPORTED_FORMAT",
 			Message:  "shadesmar policy manifest only emits JSON",
 			Hint:     "run 'shadesmar policy manifest --json'",
-			ExitCode: exitUsage,
+			ExitCode: ExitUsage,
 		}
 	}
 	raw := epvp.ManifestBytes()
@@ -78,7 +80,7 @@ func runPolicyValidate(args []string, stdin io.Reader, stdout, stderr io.Writer)
 	if helpShown, err := parseFlags(fs, args, stdout); err != nil {
 		return handleErr(err, stderr)
 	} else if helpShown {
-		return exitOK
+		return ExitOK
 	}
 
 	// STRIDE Information Disclosure invariant: never accept policy payloads via argv.
@@ -87,7 +89,7 @@ func runPolicyValidate(args []string, stdin io.Reader, stdout, stderr io.Writer)
 			Code:     "ERR_POLICY_STDIN_REQUIRED",
 			Message:  "shadesmar policy validate requires --stdin with no positional arguments",
 			Hint:     "pipe an EPVP 1.0 JSON envelope to 'shadesmar policy validate --stdin'",
-			ExitCode: exitUsage,
+			ExitCode: ExitUsage,
 		}, stderr)
 	}
 
@@ -98,5 +100,5 @@ func runPolicyValidate(args []string, stdin io.Reader, stdout, stderr io.Writer)
 	if !resp.Valid {
 		return exitPolicyInvalid
 	}
-	return exitOK
+	return ExitOK
 }

@@ -223,18 +223,18 @@ func matchGraphs(base, head *graph.ArchGraph, changes *RepoChanges) (*graphDiffR
 	}, nil
 }
 
+type pairScore struct {
+	baseID         string
+	headID         string
+	callerMismatch int
+	dist           int
+}
+
 func matchNodes(base, head *graph.ArchGraph) (baseToHead, headToBase map[string]string, baseByID, headByID map[string]graph.Node) {
 	baseToHead = make(map[string]string, len(base.Nodes))
 	headToBase = make(map[string]string, len(head.Nodes))
-	baseByID = make(map[string]graph.Node, len(base.Nodes))
-	headByID = make(map[string]graph.Node, len(head.Nodes))
-
-	for _, bn := range base.Nodes {
-		baseByID[bn.ID] = bn
-	}
-	for _, hn := range head.Nodes {
-		headByID[hn.ID] = hn
-	}
+	baseByID = indexNodesByID(base.Nodes)
+	headByID = indexNodesByID(head.Nodes)
 
 	// Pass 1: exact ID match for stable symbol IDs (non-line-numbered). Line-numbered IDs
 	// (inline handlers and sinks) flow through Pass 2 so caller context prevents cross-matching
@@ -253,21 +253,8 @@ func matchNodes(base, head *graph.ArchGraph) (baseToHead, headToBase map[string]
 	}
 
 	// Pass 2: structural match for line-numbered IDs (e.g., line shifts in routes/sinks).
-	unmatchedBase := make(map[nodeStructKey][]graph.Node)
-	for _, bn := range base.Nodes {
-		if _, matched := baseToHead[bn.ID]; !matched {
-			k := makeStructKey(bn)
-			unmatchedBase[k] = append(unmatchedBase[k], bn)
-		}
-	}
-	unmatchedHead := make(map[nodeStructKey][]graph.Node)
-	for _, hn := range head.Nodes {
-		if _, matched := headToBase[hn.ID]; !matched {
-			k := makeStructKey(hn)
-			unmatchedHead[k] = append(unmatchedHead[k], hn)
-		}
-	}
-
+	unmatchedBase := groupUnmatchedByStruct(base.Nodes, baseToHead)
+	unmatchedHead := groupUnmatchedByStruct(head.Nodes, headToBase)
 	baseIncoming := buildIncomingMap(base.Edges)
 	headIncoming := buildIncomingMap(head.Edges)
 
@@ -276,89 +263,6 @@ func matchNodes(base, head *graph.ArchGraph) (baseToHead, headToBase map[string]
 		sortedKeys = append(sortedKeys, k)
 	}
 	slices.SortFunc(sortedKeys, compareStructKeys)
-
-	type pairScore struct {
-		baseID         string
-		headID         string
-		callerMismatch int
-		dist           int
-	}
-	matchKeys := func(keys []nodeStructKey, requireCallerMatch bool) int {
-		matchedCount := 0
-		for _, k := range keys {
-			bList := unmatchedBase[k]
-			hList := unmatchedHead[k]
-			if len(hList) == 0 {
-				continue
-			}
-			pairs := make([]pairScore, 0, len(bList)*len(hList))
-			for _, bn := range bList {
-				if _, usedB := baseToHead[bn.ID]; usedB {
-					continue
-				}
-				for _, hn := range hList {
-					if _, usedH := headToBase[hn.ID]; usedH {
-						continue
-					}
-					if !compatibleScopedMiddleware(bn, hn, baseByID, headByID, baseToHead, headToBase) {
-						continue
-					}
-					mismatch := 1
-					if sharesMatchedCaller(baseIncoming[bn.ID], headIncoming[hn.ID], baseToHead) {
-						mismatch = 0
-					}
-					if requireCallerMatch && mismatch != 0 {
-						continue
-					}
-					pairs = append(pairs, pairScore{
-						baseID:         bn.ID,
-						headID:         hn.ID,
-						callerMismatch: mismatch,
-						dist:           absInt(hn.StartLine - bn.StartLine),
-					})
-				}
-			}
-			slices.SortFunc(pairs, func(a, b pairScore) int {
-				if a.callerMismatch != b.callerMismatch {
-					if a.callerMismatch < b.callerMismatch {
-						return -1
-					}
-					return 1
-				}
-				if a.dist != b.dist {
-					if a.dist < b.dist {
-						return -1
-					}
-					return 1
-				}
-				if a.baseID != b.baseID {
-					if a.baseID < b.baseID {
-						return -1
-					}
-					return 1
-				}
-				if a.headID < b.headID {
-					return -1
-				}
-				if a.headID > b.headID {
-					return 1
-				}
-				return 0
-			})
-			for _, p := range pairs {
-				if _, usedB := baseToHead[p.baseID]; usedB {
-					continue
-				}
-				if _, usedH := headToBase[p.headID]; usedH {
-					continue
-				}
-				baseToHead[p.baseID] = p.headID
-				headToBase[p.headID] = p.baseID
-				matchedCount++
-			}
-		}
-		return matchedCount
-	}
 
 	keysByOrder := make(map[int][]nodeStructKey)
 	var orders []int
@@ -373,12 +277,128 @@ func matchNodes(base, head *graph.ArchGraph) (baseToHead, headToBase map[string]
 	for _, ord := range orders {
 		keys := keysByOrder[ord]
 		if ord > 0 {
-			for matchKeys(keys, true) > 0 {
+			for matchStructuralKeys(keys, true, unmatchedBase, unmatchedHead, baseByID, headByID, baseIncoming, headIncoming, baseToHead, headToBase) > 0 {
 			}
 		}
-		matchKeys(keys, false)
+		matchStructuralKeys(keys, false, unmatchedBase, unmatchedHead, baseByID, headByID, baseIncoming, headIncoming, baseToHead, headToBase)
 	}
 	return baseToHead, headToBase, baseByID, headByID
+}
+
+func indexNodesByID(nodes []graph.Node) map[string]graph.Node {
+	out := make(map[string]graph.Node, len(nodes))
+	for _, n := range nodes {
+		out[n.ID] = n
+	}
+	return out
+}
+
+func groupUnmatchedByStruct(nodes []graph.Node, matched map[string]string) map[nodeStructKey][]graph.Node {
+	out := make(map[nodeStructKey][]graph.Node)
+	for _, n := range nodes {
+		if _, ok := matched[n.ID]; !ok {
+			k := makeStructKey(n)
+			out[k] = append(out[k], n)
+		}
+	}
+	return out
+}
+
+func matchStructuralKeys(
+	keys []nodeStructKey,
+	requireCallerMatch bool,
+	unmatchedBase, unmatchedHead map[nodeStructKey][]graph.Node,
+	baseByID, headByID map[string]graph.Node,
+	baseIncoming, headIncoming map[string][]string,
+	baseToHead, headToBase map[string]string,
+) int {
+	matchedCount := 0
+	for _, k := range keys {
+		bList := unmatchedBase[k]
+		hList := unmatchedHead[k]
+		if len(hList) == 0 {
+			continue
+		}
+		pairs := buildScoredPairs(bList, hList, requireCallerMatch, baseByID, headByID, baseIncoming, headIncoming, baseToHead, headToBase)
+		for _, p := range pairs {
+			if _, usedB := baseToHead[p.baseID]; usedB {
+				continue
+			}
+			if _, usedH := headToBase[p.headID]; usedH {
+				continue
+			}
+			baseToHead[p.baseID] = p.headID
+			headToBase[p.headID] = p.baseID
+			matchedCount++
+		}
+	}
+	return matchedCount
+}
+
+func buildScoredPairs(
+	bList, hList []graph.Node,
+	requireCallerMatch bool,
+	baseByID, headByID map[string]graph.Node,
+	baseIncoming, headIncoming map[string][]string,
+	baseToHead, headToBase map[string]string,
+) []pairScore {
+	pairs := make([]pairScore, 0, len(bList)*len(hList))
+	for _, bn := range bList {
+		if _, usedB := baseToHead[bn.ID]; usedB {
+			continue
+		}
+		for _, hn := range hList {
+			if _, usedH := headToBase[hn.ID]; usedH {
+				continue
+			}
+			if !compatibleScopedMiddleware(bn, hn, baseByID, headByID, baseToHead, headToBase) {
+				continue
+			}
+			mismatch := 1
+			if sharesMatchedCaller(baseIncoming[bn.ID], headIncoming[hn.ID], baseToHead) {
+				mismatch = 0
+			}
+			if requireCallerMatch && mismatch != 0 {
+				continue
+			}
+			pairs = append(pairs, pairScore{
+				baseID:         bn.ID,
+				headID:         hn.ID,
+				callerMismatch: mismatch,
+				dist:           absInt(hn.StartLine - bn.StartLine),
+			})
+		}
+	}
+	slices.SortFunc(pairs, comparePairScores)
+	return pairs
+}
+
+func comparePairScores(a, b pairScore) int {
+	if a.callerMismatch != b.callerMismatch {
+		if a.callerMismatch < b.callerMismatch {
+			return -1
+		}
+		return 1
+	}
+	if a.dist != b.dist {
+		if a.dist < b.dist {
+			return -1
+		}
+		return 1
+	}
+	if a.baseID != b.baseID {
+		if a.baseID < b.baseID {
+			return -1
+		}
+		return 1
+	}
+	if a.headID < b.headID {
+		return -1
+	}
+	if a.headID > b.headID {
+		return 1
+	}
+	return 0
 }
 
 func middlewareEntrypointScope(id string) (string, bool) {
@@ -491,338 +511,4 @@ func sharesMatchedCaller(baseCallers, headCallers []string, baseToHead map[strin
 		}
 	}
 	return false
-}
-
-func collectRemovedNodes(baseNodes []graph.Node, baseToHead map[string]string, overlayNodeIDs map[string]struct{}, overlayNodes *[]graph.Node) ([]graph.Node, map[string]string, []string, int) {
-	var removedNodes []graph.Node
-	removedIDMap := make(map[string]string)
-	var warnings []string
-	count := 0
-
-	for _, bn := range baseNodes {
-		if _, matched := baseToHead[bn.ID]; matched {
-			continue
-		}
-		count++
-		rn := cloneNode(bn)
-		rn.DiffState = graph.DiffRemoved
-		removedNodes = append(removedNodes, rn)
-
-		if len(*overlayNodes) >= graph.MaxGraphNodes {
-			warnings = append(warnings, fmt.Sprintf("delta graph truncated removed nodes at MaxGraphNodes (%d)", graph.MaxGraphNodes))
-			continue
-		}
-		ovNode := cloneNode(rn)
-		if _, exists := overlayNodeIDs[ovNode.ID]; exists {
-			candidate := "removed:" + ovNode.ID
-			for n := 2; ; n++ {
-				if _, used := overlayNodeIDs[candidate]; !used {
-					break
-				}
-				candidate = fmt.Sprintf("removed:%d:%s", n, ovNode.ID)
-			}
-			ovNode.ID = candidate
-		}
-		removedIDMap[bn.ID] = ovNode.ID
-		overlayNodeIDs[ovNode.ID] = struct{}{}
-		*overlayNodes = append(*overlayNodes, ovNode)
-	}
-	return removedNodes, removedIDMap, warnings, count
-}
-
-func diffEdges(baseEdges, headEdges []graph.Edge, baseToHead, removedIDMap map[string]string, overlayNodeIDs map[string]struct{}, summary *DiffSummary) (map[edgeKey]graph.Edge, []graph.Edge, []graph.Edge, []string) {
-	baseEdgeByMappedKey := make(map[edgeKey]graph.Edge, len(baseEdges))
-	for _, be := range baseEdges {
-		if mFrom, okF := baseToHead[be.From]; okF {
-			if mTo, okT := baseToHead[be.To]; okT {
-				baseEdgeByMappedKey[edgeKey{from: mFrom, to: mTo, kind: be.Kind}] = be
-			}
-		}
-	}
-
-	headEdgeSet := make(map[edgeKey]bool, len(headEdges))
-	headEdgeState := make(map[edgeKey]graph.Edge, len(headEdges))
-	overlayEdges := make([]graph.Edge, 0, len(headEdges)+len(baseEdges))
-
-	for _, he := range headEdges {
-		k := edgeKey{from: he.From, to: he.To, kind: he.Kind}
-		headEdgeSet[k] = true
-		annotated := cloneEdge(he)
-		if be, matched := baseEdgeByMappedKey[k]; matched {
-			if !slices.Equal(be.Controls, he.Controls) || be.UnguardedRisk != he.UnguardedRisk {
-				annotated.DiffState = graph.DiffModified
-				summary.ModifiedEdges++
-			} else {
-				annotated.DiffState = graph.DiffUnchanged
-			}
-		} else {
-			annotated.DiffState = graph.DiffAdded
-			summary.AddedEdges++
-		}
-		headEdgeState[k] = annotated
-		overlayEdges = append(overlayEdges, annotated)
-	}
-
-	var removedEdges []graph.Edge
-	var warnings []string
-	for _, be := range baseEdges {
-		mFrom, okF := baseToHead[be.From]
-		mTo, okT := baseToHead[be.To]
-		if okF && okT && headEdgeSet[edgeKey{from: mFrom, to: mTo, kind: be.Kind}] {
-			continue
-		}
-		summary.RemovedEdges++
-		re := cloneEdge(be)
-		re.DiffState = graph.DiffRemoved
-		removedEdges = append(removedEdges, re)
-
-		if len(overlayEdges) >= graph.MaxGraphEdges {
-			warnings = append(warnings, fmt.Sprintf("delta graph truncated removed edges at MaxGraphEdges (%d)", graph.MaxGraphEdges))
-			continue
-		}
-		ovFrom := mapBaseEndpoint(be.From, baseToHead, removedIDMap)
-		ovTo := mapBaseEndpoint(be.To, baseToHead, removedIDMap)
-		if _, ok := overlayNodeIDs[ovFrom]; !ok {
-			continue
-		}
-		if _, ok := overlayNodeIDs[ovTo]; !ok {
-			continue
-		}
-		ovEdge := cloneEdge(re)
-		ovEdge.From = ovFrom
-		ovEdge.To = ovTo
-		overlayEdges = append(overlayEdges, ovEdge)
-	}
-	return headEdgeState, overlayEdges, removedEdges, warnings
-}
-
-func mapBaseEndpoint(id string, baseToHead, removedIDMap map[string]string) string {
-	if mapped, ok := baseToHead[id]; ok {
-		return mapped
-	}
-	return removedIDMap[id]
-}
-
-func buildOverlaySlices(
-	base, head *graph.ArchGraph,
-	baseToHead, headToBase, removedIDMap map[string]string,
-	headNodeState, overlayNodeByID map[string]graph.Node,
-	headEdgeState map[edgeKey]graph.Edge,
-) []graph.FeatureSlice {
-	baseSliceByEP := make(map[string]graph.FeatureSlice, len(base.Slices))
-	for _, bsl := range base.Slices {
-		baseSliceByEP[bsl.Entrypoint.ID] = bsl
-	}
-
-	matchedBaseSliceIDs := make(map[string]bool)
-	overlaySlices := make([]graph.FeatureSlice, 0, len(head.Slices)+len(base.Slices))
-
-	for _, hsl := range head.Slices {
-		outSlice := buildHeadOverlaySlice(hsl, baseToHead, headToBase, removedIDMap, headNodeState, overlayNodeByID, headEdgeState, baseSliceByEP, matchedBaseSliceIDs)
-		overlaySlices = append(overlaySlices, outSlice)
-	}
-
-	usedSliceIDs := make(map[string]bool, len(overlaySlices))
-	for _, sl := range overlaySlices {
-		usedSliceIDs[sl.FeatureID] = true
-	}
-	for _, bsl := range base.Slices {
-		if matchedBaseSliceIDs[bsl.FeatureID] {
-			continue
-		}
-		if removedSlice, ok := buildRemovedOverlaySlice(bsl, baseToHead, removedIDMap, overlayNodeByID, usedSliceIDs); ok {
-			overlaySlices = append(overlaySlices, removedSlice)
-		}
-	}
-	return overlaySlices
-}
-
-func buildHeadOverlaySlice(
-	hsl graph.FeatureSlice,
-	baseToHead, headToBase, removedIDMap map[string]string,
-	headNodeState, overlayNodeByID map[string]graph.Node,
-	headEdgeState map[edgeKey]graph.Edge,
-	baseSliceByEP map[string]graph.FeatureSlice,
-	matchedBaseSliceIDs map[string]bool,
-) graph.FeatureSlice {
-	sliceNodeMap := make(map[string]graph.Node, len(hsl.Nodes))
-	for _, hn := range hsl.Nodes {
-		if st, ok := headNodeState[hn.ID]; ok {
-			sliceNodeMap[st.ID] = cloneNode(st)
-		} else {
-			sliceNodeMap[hn.ID] = cloneNode(hn)
-		}
-	}
-
-	sliceEdgeMap := make(map[edgeKey]graph.Edge, len(hsl.Edges))
-	for _, he := range hsl.Edges {
-		k := edgeKey{from: he.From, to: he.To, kind: he.Kind}
-		cp := cloneEdge(he)
-		if st, ok := headEdgeState[k]; ok {
-			cp.DiffState = st.DiffState
-		} else {
-			cp.DiffState = graph.DiffAdded
-		}
-		sliceEdgeMap[k] = cp
-	}
-
-	baseEPID, matched := headToBase[hsl.Entrypoint.ID]
-	if matched {
-		if bsl, ok := baseSliceByEP[baseEPID]; ok {
-			matchedBaseSliceIDs[bsl.FeatureID] = true
-			annotateMatchedSliceDelta(bsl, baseToHead, removedIDMap, overlayNodeByID, sliceNodeMap, sliceEdgeMap)
-		}
-	} else {
-		for k, e := range sliceEdgeMap {
-			e.DiffState = graph.DiffAdded
-			sliceEdgeMap[k] = e
-		}
-	}
-
-	nodes := make([]graph.Node, 0, len(sliceNodeMap))
-	for _, n := range sliceNodeMap {
-		nodes = append(nodes, n)
-	}
-	edges := make([]graph.Edge, 0, len(sliceEdgeMap))
-	for _, e := range sliceEdgeMap {
-		edges = append(edges, e)
-	}
-	ep := headNodeState[hsl.Entrypoint.ID]
-	tb := hsl.TrustBoundary
-	if tb == "" {
-		tb = graph.ClassifyTrustBoundary(ep)
-	}
-	return graph.FeatureSlice{
-		FeatureID:          hsl.FeatureID,
-		TrustBoundary:      tb,
-		Entrypoint:         ep,
-		Nodes:              nodes,
-		Edges:              edges,
-		UnguardedSinkCount: hsl.UnguardedSinkCount,
-	}
-}
-
-func annotateMatchedSliceDelta(
-	bsl graph.FeatureSlice,
-	baseToHead, removedIDMap map[string]string,
-	overlayNodeByID, sliceNodeMap map[string]graph.Node,
-	sliceEdgeMap map[edgeKey]graph.Edge,
-) {
-	baseSliceEdgeSet := make(map[edgeKey]graph.Edge, len(bsl.Edges))
-	for _, be := range bsl.Edges {
-		if mFrom, okF := baseToHead[be.From]; okF {
-			if mTo, okT := baseToHead[be.To]; okT {
-				baseSliceEdgeSet[edgeKey{from: mFrom, to: mTo, kind: be.Kind}] = be
-			}
-		}
-	}
-	for k, he := range sliceEdgeMap {
-		if be, ok := baseSliceEdgeSet[k]; ok {
-			if !slices.Equal(be.Controls, he.Controls) || be.UnguardedRisk != he.UnguardedRisk {
-				he.DiffState = graph.DiffModified
-			} else {
-				he.DiffState = graph.DiffUnchanged
-			}
-		} else {
-			he.DiffState = graph.DiffAdded
-		}
-		sliceEdgeMap[k] = he
-	}
-
-	for _, bn := range bsl.Nodes {
-		if _, ok := baseToHead[bn.ID]; ok {
-			continue
-		}
-		ovID := removedIDMap[bn.ID]
-		if ovID == "" {
-			continue
-		}
-		if _, exists := sliceNodeMap[ovID]; !exists && len(sliceNodeMap) < graph.MaxSliceNodes {
-			if ovNode, ok := overlayNodeByID[ovID]; ok {
-				sliceNodeMap[ovID] = cloneNode(ovNode)
-			}
-		}
-	}
-	for _, be := range bsl.Edges {
-		ovFrom := mapBaseEndpoint(be.From, baseToHead, removedIDMap)
-		ovTo := mapBaseEndpoint(be.To, baseToHead, removedIDMap)
-		k := edgeKey{from: ovFrom, to: ovTo, kind: be.Kind}
-		if _, exists := sliceEdgeMap[k]; exists {
-			continue
-		}
-		if _, ok := sliceNodeMap[ovFrom]; !ok {
-			continue
-		}
-		if _, ok := sliceNodeMap[ovTo]; !ok {
-			continue
-		}
-		if len(sliceEdgeMap) >= graph.MaxSliceEdges {
-			break
-		}
-		re := cloneEdge(be)
-		re.From = ovFrom
-		re.To = ovTo
-		re.DiffState = graph.DiffRemoved
-		sliceEdgeMap[k] = re
-	}
-}
-
-func buildRemovedOverlaySlice(
-	bsl graph.FeatureSlice,
-	baseToHead, removedIDMap map[string]string,
-	overlayNodeByID map[string]graph.Node,
-	usedSliceIDs map[string]bool,
-) (graph.FeatureSlice, bool) {
-	epOvID := removedIDMap[bsl.Entrypoint.ID]
-	if epOvID == "" {
-		return graph.FeatureSlice{}, false
-	}
-	epNode, ok := overlayNodeByID[epOvID]
-	if !ok {
-		return graph.FeatureSlice{}, false
-	}
-	featID := bsl.FeatureID
-	if usedSliceIDs[featID] {
-		featID = epOvID
-	}
-	usedSliceIDs[featID] = true
-
-	sliceNodeMap := make(map[string]graph.Node, len(bsl.Nodes))
-	for _, bn := range bsl.Nodes {
-		ovID := mapBaseEndpoint(bn.ID, baseToHead, removedIDMap)
-		if ovNode, exists := overlayNodeByID[ovID]; exists && len(sliceNodeMap) < graph.MaxSliceNodes {
-			sliceNodeMap[ovID] = cloneNode(ovNode)
-		}
-	}
-	var slEdges []graph.Edge
-	for _, be := range bsl.Edges {
-		ovFrom := mapBaseEndpoint(be.From, baseToHead, removedIDMap)
-		ovTo := mapBaseEndpoint(be.To, baseToHead, removedIDMap)
-		if _, okF := sliceNodeMap[ovFrom]; !okF {
-			continue
-		}
-		if _, okT := sliceNodeMap[ovTo]; !okT {
-			continue
-		}
-		if len(slEdges) >= graph.MaxSliceEdges {
-			break
-		}
-		re := cloneEdge(be)
-		re.From = ovFrom
-		re.To = ovTo
-		re.DiffState = graph.DiffRemoved
-		slEdges = append(slEdges, re)
-	}
-	slNodes := make([]graph.Node, 0, len(sliceNodeMap))
-	for _, n := range sliceNodeMap {
-		slNodes = append(slNodes, n)
-	}
-	epCopy := cloneNode(epNode)
-	return graph.FeatureSlice{
-		FeatureID:     featID,
-		TrustBoundary: graph.ClassifyTrustBoundary(epCopy),
-		Entrypoint:    epCopy,
-		Nodes:         slNodes,
-		Edges:         slEdges,
-	}, true
 }

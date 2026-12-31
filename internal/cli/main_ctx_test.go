@@ -1,4 +1,4 @@
-package main
+package cli
 
 import (
 	"bytes"
@@ -13,7 +13,7 @@ func TestRunDiffPropagatesContextCancellation(t *testing.T) {
 
 	var stdout, stderr bytes.Buffer
 	code := runContext(ctx, []string{"diff", "--base", "main"}, &stdout, &stderr)
-	if code == exitOK {
+	if code == ExitOK {
 		t.Fatalf("expected non-zero exit code for cancelled context, got %d (stdout=%q)", code, stdout.String())
 	}
 	if !strings.Contains(stderr.String(), context.Canceled.Error()) {

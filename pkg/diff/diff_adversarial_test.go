@@ -408,3 +408,41 @@ func FuzzParseLsTreeRecords(f *testing.F) {
 		}
 	})
 }
+
+func TestWriteSnapshotDirClosesRootBeforeCleanup(t *testing.T) {
+	dir := t.TempDir()
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, out)
+		}
+	}
+	runGit("init")
+	runGit("config", "user.email", "test@example.com")
+	runGit("config", "user.name", "Test")
+	if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte("package main\nfunc main() {}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", "main.go")
+	runGit("commit", "-m", "init")
+
+	gr, err := openHardenedGitRepo(context.Background(), dir)
+	if err != nil {
+		t.Fatalf("openHardenedGitRepo failed: %v", err)
+	}
+
+	bogusSHA := strings.Repeat("f", 40)
+	bySHA := map[string][]lsTreeEntry{
+		bogusSHA: {{Mode: "100644", Type: "blob", SHA: bogusSHA, Size: 10, Path: "main.go"}},
+	}
+
+	snapDir, _, cleanup, err := gr.writeSnapshotDir(context.Background(), bySHA, 1024, nil)
+	if err == nil {
+		cleanup()
+		t.Fatal("expected writeSnapshotDir to fail on nonexistent blob SHA")
+	}
+	if snapDir != "" {
+		t.Fatalf("expected empty snapDir on error, got %q", snapDir)
+	}
+}
