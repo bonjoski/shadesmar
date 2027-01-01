@@ -8,12 +8,15 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"strings"
 	"time"
+
+	"github.com/bonjoski/kit/redact"
 
 	"github.com/bonjoski/shadesmar/pkg/diff"
 	"github.com/bonjoski/shadesmar/pkg/explain"
@@ -88,7 +91,7 @@ type Server struct {
 	repoPath       string
 	version        string
 
-	token   string
+	token   redact.Secret[string]
 	ln      net.Listener
 	addr    string
 	portStr string
@@ -174,7 +177,7 @@ func NewServer(cfg Config) (*Server, error) {
 		explainer:      explainer,
 		repoPath:       strings.TrimSpace(cfg.RepoPath),
 		version:        ver,
-		token:          token,
+		token:          redact.NewSecret(token),
 		ln:             ln,
 		addr:           ln.Addr().String(),
 		portStr:        fmt.Sprintf("%d", tcpAddr.Port),
@@ -205,12 +208,12 @@ func (s *Server) BaseURL() string {
 
 // URL returns the launch URL carrying the CSPRNG session token in the URL fragment.
 func (s *Server) URL() string {
-	return "http://" + s.addr + "/#token=" + s.token
+	return "http://" + s.addr + "/#token=" + s.token.Reveal()
 }
 
 // Token returns the per-process CSPRNG session token required on /api/* requests.
 func (s *Server) Token() string {
-	return s.token
+	return s.token.Reveal()
 }
 
 // Handler returns the hardened HTTP handler (for testing or direct inspection).
@@ -237,6 +240,7 @@ func (s *Server) Serve(ctx context.Context) error {
 	case err := <-errCh:
 		return err
 	case <-ctx.Done():
+		slog.Info("shadesmar UI server shutting down", "addr", s.addr)
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
 		if shutdownErr := s.httpSrv.Shutdown(shutdownCtx); shutdownErr != nil {
@@ -345,7 +349,8 @@ func (s *Server) protectAPI(next http.Handler) http.Handler {
 		}
 
 		provided := extractBearerOrHeaderToken(r)
-		if len(provided) != len(s.token) || subtle.ConstantTimeCompare([]byte(provided), []byte(s.token)) != 1 {
+		expected := s.token.Reveal()
+		if len(provided) != len(expected) || subtle.ConstantTimeCompare([]byte(provided), []byte(expected)) != 1 {
 			writeJSONError(w, http.StatusUnauthorized, "invalid or missing session token")
 			return
 		}

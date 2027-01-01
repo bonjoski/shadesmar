@@ -5,8 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"strings"
+
+	"github.com/bonjoski/kit/logging"
 
 	"github.com/bonjoski/shadesmar/pkg/diff"
 	"github.com/bonjoski/shadesmar/pkg/epvp"
@@ -25,11 +28,19 @@ func runServe(ctx context.Context, args []string, stdout io.Writer, activePolicy
 	explainFlag := fs.Bool("explain", false, "enable optional loopback explainer")
 	explainProvider := fs.String("explain-provider", string(explain.ProviderAuto), "explainer provider when --explain is set (auto|ollama|mcp)")
 	ollamaModel := fs.String("ollama-model", "", "optional Ollama model name when --explain is set")
+	logFormat := fs.String("log-format", "json", "structured log format on stderr (json|text)")
+	logLevel := fs.String("log-level", "info", "structured log level on stderr (debug|info|warn|error)")
 	if helpShown, err := parseFlags(fs, args, stdout); err != nil {
 		return err
 	} else if helpShown {
 		return nil
 	}
+
+	logger, err := configureServeLogger(*logFormat, *logLevel, os.Stderr)
+	if err != nil {
+		return err
+	}
+	slog.SetDefault(logger)
 
 	if err := validateServeInputs(*mode, *diffRef, activePolicy, policyActive); err != nil {
 		return err
@@ -71,7 +82,18 @@ func runServe(ctx context.Context, args []string, stdout io.Writer, activePolicy
 	_, _ = fmt.Fprintf(stdout, "repo=%s mode=%s slices=%d nodes=%d edges=%d explain=%t\n",
 		archGraph.RepoName, *mode, len(archGraph.Slices), len(archGraph.Nodes), len(archGraph.Edges), *explainFlag)
 
+	slog.Info("shadesmar serve starting",
+		"addr", srv.Addr(),
+		"repo", archGraph.RepoName,
+		"mode", *mode,
+		"slices", len(archGraph.Slices),
+		"nodes", len(archGraph.Nodes),
+		"edges", len(archGraph.Edges),
+		"explain", *explainFlag,
+	)
+
 	if err := srv.Serve(ctx); err != nil {
+		slog.Error("shadesmar serve failed", "error", err)
 		return &FixForwardError{
 			Code:     "ERR_UI_SERVER_FAILED",
 			Message:  err.Error(),
@@ -79,6 +101,48 @@ func runServe(ctx context.Context, args []string, stdout io.Writer, activePolicy
 		}
 	}
 	return nil
+}
+
+func configureServeLogger(format, level string, w io.Writer) (*slog.Logger, error) {
+	if w == nil {
+		w = os.Stderr
+	}
+	fmtNorm := strings.ToLower(strings.TrimSpace(format))
+	switch fmtNorm {
+	case "json", "text":
+	default:
+		return nil, &FixForwardError{
+			Code:     "ERR_INVALID_LOG_FORMAT",
+			Message:  fmt.Sprintf("invalid --log-format %q", format),
+			Hint:     "allowed values: json, text",
+			ExitCode: ExitUsage,
+		}
+	}
+
+	var lvl slog.Level
+	switch strings.ToLower(strings.TrimSpace(level)) {
+	case "debug":
+		lvl = slog.LevelDebug
+	case "info":
+		lvl = slog.LevelInfo
+	case "warn":
+		lvl = slog.LevelWarn
+	case "error":
+		lvl = slog.LevelError
+	default:
+		return nil, &FixForwardError{
+			Code:     "ERR_INVALID_LOG_LEVEL",
+			Message:  fmt.Sprintf("invalid --log-level %q", level),
+			Hint:     "allowed values: debug, info, warn, error",
+			ExitCode: ExitUsage,
+		}
+	}
+
+	return logging.NewLogger(logging.Config{
+		Format: fmtNorm,
+		Level:  lvl,
+		Writer: w,
+	}), nil
 }
 
 func validateServeInputs(mode, diffRef string, activePolicy epvp.Policy, policyActive bool) error {

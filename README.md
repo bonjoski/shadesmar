@@ -64,9 +64,10 @@ See the full walkthroughs in **[docs/use-cases/](docs/use-cases/README.md)**:
    ```bash
    shadesmar doctor --json
    ```
-2. **Launch the hardened `127.0.0.1:0` explorer in Security mode with PR Diff overlay:**
+2. **Launch the hardened `127.0.0.1:0` explorer in Security mode with PR Diff overlay (structured stderr logging defaults to `--log-format=json --log-level=info`; supports `json|text` and `debug|info|warn|error`):**
    ```bash
    shadesmar serve --mode security --diff main --explain
+   shadesmar serve --log-format=text --log-level=debug
    ```
 3. **Gate a branch/PR on unguarded paths or removed security controls (`exit 10` on regression; optionally scope with `--trust-tier`):**
    ```bash
