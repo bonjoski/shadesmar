@@ -341,9 +341,8 @@ func okHandler(w http.ResponseWriter, r *http.Request) { _ = exec.Command("id") 
 	var wg sync.WaitGroup
 	errs := make(chan error, workers)
 	for i := 0; i < workers; i++ {
-		wg.Add(1)
-		go func(idx int) {
-			defer wg.Done()
+		idx := i
+		wg.Go(func() {
 			d, err := Analyze(context.Background(), Options{RepoPath: dir, BaseRef: "main"})
 			if err != nil {
 				errs <- fmt.Errorf("worker %d: %w", idx, err)
@@ -352,7 +351,7 @@ func okHandler(w http.ResponseWriter, r *http.Request) { _ = exec.Command("id") 
 			if d.Summary.NewUnguardedPaths != 1 {
 				errs <- fmt.Errorf("worker %d: NewUnguardedPaths = %d, want 1", idx, d.Summary.NewUnguardedPaths)
 			}
-		}(i)
+		})
 	}
 	wg.Wait()
 	close(errs)

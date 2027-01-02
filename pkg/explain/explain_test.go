@@ -308,16 +308,14 @@ func TestZeroKeyMCPPrepareSubmitSingleUseAndRace(t *testing.T) {
 	var okCount int
 	var mu sync.Mutex
 	for i := 0; i < workers; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			res, err := svc.Submit(context.Background(), prep.PrepareBundle.Ticket, json.RawMessage(`{"summary":"Executes command handler.","security_posture":"unguarded"}`))
 			if err == nil && res != nil && res.Status == StatusSynthesized {
 				mu.Lock()
 				okCount++
 				mu.Unlock()
 			}
-		}()
+		})
 	}
 	wg.Wait()
 	if okCount != 1 {

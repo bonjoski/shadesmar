@@ -289,16 +289,14 @@ func TestValidate_ConcurrentStressN16(t *testing.T) {
 	payload := `{"protocol_version":"1.0","tool":"shadesmar","policy":{"loopback_only":true,"require_csp_headers":true,"max_files_per_scan":1000}}`
 	var wg sync.WaitGroup
 	for i := 0; i < 16; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			for j := 0; j < 25; j++ {
 				resp := ValidateReader(strings.NewReader(payload))
 				if !resp.Valid {
 					t.Errorf("concurrent validation failed: %+v", resp)
 				}
 			}
-		}()
+		})
 	}
 	wg.Wait()
 }

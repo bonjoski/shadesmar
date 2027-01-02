@@ -107,8 +107,7 @@ func handleErr(err error, stderr io.Writer) int {
 	if err == nil {
 		return ExitOK
 	}
-	var ff *FixForwardError
-	if errors.As(err, &ff) {
+	if ff, ok := errors.AsType[*FixForwardError](err); ok {
 		_, _ = fmt.Fprintln(stderr, ff.Error())
 		if ff.ExitCode != 0 {
 			return ff.ExitCode

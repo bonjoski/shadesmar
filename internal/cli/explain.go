@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/bonjoski/kit/resilience"
 	"github.com/bonjoski/shadesmar/pkg/epvp"
 	"github.com/bonjoski/shadesmar/pkg/explain"
 )
@@ -198,6 +199,14 @@ func mapExplainErr(err error) error {
 			Code:     "ERR_NON_LOOPBACK_OLLAMA",
 			Message:  err.Error(),
 			Hint:     "pin OLLAMA_HOST to http://127.0.0.1:11434 or http://[::1]:11434",
+			ExitCode: ExitFailClose,
+		}
+	}
+	if errors.Is(err, resilience.ErrCircuitOpen) {
+		return &FixForwardError{
+			Code:     "ERR_OLLAMA_CIRCUIT_OPEN",
+			Message:  err.Error(),
+			Hint:     "wait for the Ollama circuit breaker reset timeout or use --provider mcp",
 			ExitCode: ExitFailClose,
 		}
 	}

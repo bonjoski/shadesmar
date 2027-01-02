@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/bonjoski/kit/resilience"
 	"github.com/bonjoski/shadesmar/pkg/explain"
 	"github.com/bonjoski/shadesmar/pkg/graph"
 )
@@ -177,6 +178,10 @@ func (s *Server) handleAPIExplain(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		if errors.Is(err, explain.ErrNonLoopbackOllama) || errors.Is(err, explain.ErrRedirectBlocked) {
 			writeJSONError(w, http.StatusForbidden, explain.SanitizeText(err.Error(), 256))
+			return
+		}
+		if errors.Is(err, resilience.ErrCircuitOpen) {
+			writeJSONError(w, http.StatusServiceUnavailable, explain.SanitizeText(err.Error(), 256))
 			return
 		}
 		writeJSONError(w, http.StatusBadGateway, explain.SanitizeText(err.Error(), 256))

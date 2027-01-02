@@ -11,9 +11,16 @@ import (
 	"net/http"
 	"strings"
 	"syscall"
+	"time"
 
+	"github.com/bonjoski/kit/resilience"
 	"github.com/bonjoski/kit/safehttp"
 	"github.com/bonjoski/shadesmar/pkg/graph"
+)
+
+const (
+	defaultOllamaCallTimeout = 60 * time.Second
+	maxErrorBodyReadBytes    = 4096
 )
 
 type ollamaGenerateRequest struct {
@@ -37,6 +44,11 @@ func (s *Service) callOllama(ctx context.Context, bundle PromptBundle) (*Explana
 	if err != nil {
 		return nil, err
 	}
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, defaultOllamaCallTimeout)
+		defer cancel()
+	}
 
 	reqBody := ollamaGenerateRequest{
 		Model:  s.model,
@@ -54,28 +66,24 @@ func (s *Service) callOllama(ctx context.Context, bundle PromptBundle) (*Explana
 		return nil, fmt.Errorf("encode ollama request: %w", err)
 	}
 
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/api/generate", bytes.NewReader(encoded))
-	if err != nil {
-		return nil, fmt.Errorf("build ollama request: %w", err)
+	var rawBody []byte
+	callFn := func(callCtx context.Context) error {
+		return resilience.Retry(callCtx, s.retryCfg, isTransientOllamaError, func(attemptCtx context.Context) error {
+			body, aErr := s.doOllamaAttempt(attemptCtx, baseURL, encoded)
+			if aErr != nil {
+				return aErr
+			}
+			rawBody = body
+			return nil
+		})
 	}
-	httpReq.Header.Set("Content-Type", "application/json")
-	httpReq.Header.Set("Accept", "application/json")
-
-	resp, err := s.client.Do(httpReq)
+	if s.breaker != nil {
+		err = s.breaker.Do(ctx, callFn)
+	} else {
+		err = callFn(ctx)
+	}
 	if err != nil {
 		return nil, err
-	}
-	defer func() { _ = resp.Body.Close() }()
-
-	rawBody, err := safehttp.ReadBounded(resp.Body, MaxResponseBytes)
-	if err != nil {
-		if errors.Is(err, safehttp.ErrBodyTooLarge) {
-			return nil, fmt.Errorf("ollama response exceeded %d bytes", MaxResponseBytes)
-		}
-		return nil, fmt.Errorf("read ollama response: %w", err)
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("ollama returned HTTP %d: %s", resp.StatusCode, SanitizeText(string(rawBody), 256))
 	}
 
 	var genResp ollamaGenerateResponse
@@ -243,18 +251,86 @@ func findNode(g *graph.ArchGraph, id string) (graph.Node, bool) {
 	return graph.Node{}, false
 }
 
+func (s *Service) doOllamaAttempt(ctx context.Context, baseURL string, encoded []byte) ([]byte, error) {
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/api/generate", bytes.NewReader(encoded))
+	if err != nil {
+		return nil, fmt.Errorf("build ollama request: %w", err)
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	httpReq.Header.Set("Accept", "application/json")
+
+	resp, err := s.client.Do(httpReq)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		errBody, _ := safehttp.ReadBounded(resp.Body, maxErrorBodyReadBytes)
+		_ = safehttp.DrainAndClose(resp.Body, safehttp.DefaultMaxDrainBytes)
+		return nil, &ollamaHTTPError{
+			statusCode: resp.StatusCode,
+			body:       SanitizeText(string(errBody), 256),
+		}
+	}
+
+	body, readErr := safehttp.ReadBounded(resp.Body, MaxResponseBytes)
+	_ = safehttp.DrainAndClose(resp.Body, safehttp.DefaultMaxDrainBytes)
+	if readErr != nil {
+		if errors.Is(readErr, safehttp.ErrBodyTooLarge) {
+			return nil, fmt.Errorf("ollama response exceeded %d bytes: %w", MaxResponseBytes, readErr)
+		}
+		return nil, fmt.Errorf("read ollama response: %w", readErr)
+	}
+	return body, nil
+}
+
+type ollamaHTTPError struct {
+	statusCode int
+	body       string
+}
+
+func (e *ollamaHTTPError) Error() string {
+	return fmt.Sprintf("ollama returned HTTP %d: %s", e.statusCode, e.body)
+}
+
+func isTransientOllamaError(err error) bool {
+	httpErr, ok := errors.AsType[*ollamaHTTPError](err)
+	if !ok {
+		return false
+	}
+	return httpErr.statusCode == http.StatusTooManyRequests || httpErr.statusCode == http.StatusServiceUnavailable
+}
+
+func shouldTripOllamaBreaker(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) ||
+		errors.Is(err, ErrNonLoopbackOllama) ||
+		errors.Is(err, ErrRedirectBlocked) ||
+		errors.Is(err, safehttp.ErrBodyTooLarge) {
+		return false
+	}
+	if httpErr, ok := errors.AsType[*ollamaHTTPError](err); ok {
+		if httpErr.statusCode >= 400 && httpErr.statusCode < 500 && httpErr.statusCode != http.StatusTooManyRequests {
+			return false
+		}
+		return true
+	}
+	return true
+}
+
 func isOllamaReachabilityError(err error) bool {
 	if err == nil {
 		return false
 	}
-	if errors.Is(err, ErrNonLoopbackOllama) || errors.Is(err, ErrRedirectBlocked) {
+	if errors.Is(err, ErrNonLoopbackOllama) || errors.Is(err, ErrRedirectBlocked) || errors.Is(err, resilience.ErrCircuitOpen) {
 		return false
 	}
 	if errors.Is(err, syscall.ECONNREFUSED) {
 		return true
 	}
-	var opErr *net.OpError
-	if errors.As(err, &opErr) {
+	if opErr, ok := errors.AsType[*net.OpError](err); ok {
 		return opErr.Op == "dial"
 	}
 	return false

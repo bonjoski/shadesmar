@@ -283,8 +283,8 @@ func TestDoctorRejectsNonLoopbackOllamaHost(t *testing.T) {
 			cmd := exec.Command(bin, "doctor")
 			cmd.Env = append(os.Environ(), "OLLAMA_HOST="+host)
 			out, err := cmd.CombinedOutput()
-			var exitErr *exec.ExitError
-			if !errors.As(err, &exitErr) {
+			exitErr, ok := errors.AsType[*exec.ExitError](err)
+			if !ok {
 				t.Fatalf("expected non-zero exit for %q, got err=%v out=%s", host, err, string(out))
 			}
 			if exitErr.ExitCode() != 10 {
@@ -309,8 +309,8 @@ func TestGitRefInjectionBlocked(t *testing.T) {
 		t.Run(strings.Join(args, "_"), func(t *testing.T) {
 			cmd := exec.Command(bin, args...)
 			out, err := cmd.CombinedOutput()
-			var exitErr *exec.ExitError
-			if !errors.As(err, &exitErr) {
+			exitErr, ok := errors.AsType[*exec.ExitError](err)
+			if !ok {
 				t.Fatalf("expected failure for %v, got err=%v out=%s", args, err, string(out))
 			}
 			code := exitErr.ExitCode()
@@ -781,8 +781,8 @@ func readHandler(w http.ResponseWriter, r *http.Request) {
 		t.Fatal(err)
 	}
 	cfgOut, cfgErr := exec.Command(bin, "export", "--repo", repoB, "--json").CombinedOutput()
-	var cfgExit *exec.ExitError
-	if !errors.As(cfgErr, &cfgExit) || cfgExit.ExitCode() != 10 {
+	cfgExit, ok := errors.AsType[*exec.ExitError](cfgErr)
+	if !ok || cfgExit.ExitCode() != 10 {
 		t.Fatalf("symlink .shadesmar.yaml exit=%v (code=%v), want exit 10\nout=%s", cfgErr, cfgExit, string(cfgOut))
 	}
 
@@ -793,20 +793,18 @@ func readHandler(w http.ResponseWriter, r *http.Request) {
 		t.Fatal(err)
 	}
 	modOut, modErr := exec.Command(bin, "export", "--repo", repoC, "--json").CombinedOutput()
-	var modExit *exec.ExitError
-	if !errors.As(modErr, &modExit) || modExit.ExitCode() != 10 {
+	modExit, ok := errors.AsType[*exec.ExitError](modErr)
+	if !ok || modExit.ExitCode() != 10 {
 		t.Fatalf("symlink go.mod exit=%v (code=%v), want exit 10\nout=%s", modErr, modExit, string(modOut))
 	}
 
 	// 4. Repo D: non-regular FIFO at go.mod must fail closed immediately without hanging.
 	repoD := t.TempDir()
 	writeAdvFile(t, repoD, "main.go", "package main\nfunc main() {}\n")
-	if err := syscall.Mkfifo(filepath.Join(repoD, "go.mod"), 0o600); err != nil {
-		t.Skipf("mkfifo unsupported: %v", err)
-	}
+	mkfifoTest(t, filepath.Join(repoD, "go.mod"))
 	fifoOut, fifoErr := exec.Command(bin, "export", "--repo", repoD, "--json").CombinedOutput()
-	var fifoExit *exec.ExitError
-	if !errors.As(fifoErr, &fifoExit) || fifoExit.ExitCode() != 10 {
+	fifoExit, ok := errors.AsType[*exec.ExitError](fifoErr)
+	if !ok || fifoExit.ExitCode() != 10 {
 		t.Fatalf("FIFO go.mod exit=%v (code=%v), want exit 10\nout=%s", fifoErr, fifoExit, string(fifoOut))
 	}
 
@@ -906,8 +904,8 @@ func execHandler(w http.ResponseWriter, r *http.Request) { _ = exec.Command("id"
 	// 2. --fail-on-unguarded exits with code 10.
 	failCmd := exec.Command(bin, "diff", "--repo", dir, "--base", "main", "--fail-on-unguarded")
 	failOut, failErr := failCmd.CombinedOutput()
-	var exitErr *exec.ExitError
-	if !errors.As(failErr, &exitErr) || exitErr.ExitCode() != 10 {
+	exitErr, ok := errors.AsType[*exec.ExitError](failErr)
+	if !ok || exitErr.ExitCode() != 10 {
 		t.Fatalf("--fail-on-unguarded exit=%v, want 10\nout=%s", failErr, string(failOut))
 	}
 
@@ -940,8 +938,8 @@ func execHandler(w http.ResponseWriter, r *http.Request) { _ = exec.Command("id"
 	crafted := t.TempDir()
 	writeAdvFile(t, crafted, ".git", "gitdir: "+filepath.Join(dir, ".git")+"\n")
 	craftOut, craftErr := exec.Command(bin, "diff", "--repo", crafted, "--base", "main").CombinedOutput()
-	var craftExit *exec.ExitError
-	if !errors.As(craftErr, &craftExit) || craftExit.ExitCode() != 10 {
+	craftExit, ok := errors.AsType[*exec.ExitError](craftErr)
+	if !ok || craftExit.ExitCode() != 10 {
 		t.Fatalf("external .git gitdir escape exit=%v, want 10\nout=%s", craftErr, string(craftOut))
 	}
 }
@@ -981,11 +979,10 @@ func runWorker(w http.ResponseWriter, r *http.Request) { _ = exec.Command("id") 
 	procs := make([]*liveServeProc, workers)
 	var startWG sync.WaitGroup
 	for i := 0; i < workers; i++ {
-		startWG.Add(1)
-		go func(idx int) {
-			defer startWG.Done()
+		idx := i
+		startWG.Go(func() {
 			procs[idx] = startLiveServe(t, bin, "--repo", repos[idx], "--mode", "security", "--diff", "main")
-		}(i)
+		})
 	}
 	startWG.Wait()
 	defer func() {
@@ -1017,9 +1014,8 @@ func runWorker(w http.ResponseWriter, r *http.Request) { _ = exec.Command("id") 
 	client := &http.Client{Timeout: 4 * time.Second}
 
 	for i := 0; i < workers; i++ {
-		reqWG.Add(1)
-		go func(idx int) {
-			defer reqWG.Done()
+		idx := i
+		reqWG.Go(func() {
 			p := procs[idx]
 			peer := procs[(idx+1)%workers]
 
@@ -1094,7 +1090,7 @@ func runWorker(w http.ResponseWriter, r *http.Request) { _ = exec.Command("id") 
 			if len(br.UnguardedEntrypoints) != 1 {
 				errs <- fmt.Errorf("worker %d UnguardedEntrypoints=%v, want 1", idx, br.UnguardedEntrypoints)
 			}
-		}(i)
+		})
 	}
 	reqWG.Wait()
 	close(errs)
@@ -1138,9 +1134,8 @@ func TestConcurrentRegistryRunAllN8(t *testing.T) {
 	var wg sync.WaitGroup
 	errs := make(chan error, workers)
 	for i := 0; i < workers; i++ {
-		wg.Add(1)
-		go func(idx int) {
-			defer wg.Done()
+		idx := i
+		wg.Go(func() {
 			g, err := reg.RunAll(context.Background(), dirs[idx], extract.Request{})
 			if err != nil {
 				errs <- fmt.Errorf("worker %d: %w", idx, err)
@@ -1149,7 +1144,7 @@ func TestConcurrentRegistryRunAllN8(t *testing.T) {
 			if len(g.Nodes) != 1 || g.Nodes[0].ID != "surface:cli:root" {
 				errs <- fmt.Errorf("worker %d: unexpected nodes %#v", idx, g.Nodes)
 			}
-		}(i)
+		})
 	}
 	wg.Wait()
 	close(errs)
@@ -1339,8 +1334,8 @@ func spoofDynHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	failOut, failErr := runCLIWithTimeout(t, 15*time.Second, bin, nil, "diff", "--repo", dir, "--base", "main", "--fail-on-unguarded")
-	var exitErr *exec.ExitError
-	if !errors.As(failErr, &exitErr) || exitErr.ExitCode() != 10 {
+	exitErr, ok := errors.AsType[*exec.ExitError](failErr)
+	if !ok || exitErr.ExitCode() != 10 {
 		t.Fatalf("diff --fail-on-unguarded exit=%v, want 10\nout=%s", failErr, string(failOut))
 	}
 
@@ -1504,8 +1499,8 @@ func runExec(w http.ResponseWriter, r *http.Request) {
 	}
 
 	diffOut, diffErr := runCLIWithTimeout(t, 15*time.Second, bin, nil, "diff", "--repo", dir, "--base", "main", "--fail-on-unguarded")
-	var exitErr *exec.ExitError
-	if !errors.As(diffErr, &exitErr) || exitErr.ExitCode() != 10 {
+	exitErr, ok := errors.AsType[*exec.ExitError](diffErr)
+	if !ok || exitErr.ExitCode() != 10 {
 		t.Fatalf("diff --fail-on-unguarded exit=%v, want 10\nout=%s", diffErr, string(diffOut))
 	}
 }

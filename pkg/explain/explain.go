@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/bonjoski/kit/resilience"
 	"github.com/bonjoski/shadesmar/pkg/graph"
 )
 
@@ -141,6 +142,8 @@ type Service struct {
 	defaultProvider Provider
 	repoPath        string
 	client          *http.Client
+	breaker         *resilience.Breaker
+	retryCfg        resilience.RetryConfig
 	hmacKey         [32]byte
 	nowFunc         func() time.Time
 
@@ -182,15 +185,33 @@ func NewService(opts Options) (*Service, error) {
 		return nil, fmt.Errorf("generate explainer hmac key: %w", err)
 	}
 
+	breaker, err := resilience.NewBreaker(resilience.BreakerConfig{
+		FailureThreshold:  3,
+		ResetTimeout:      15 * time.Second,
+		HalfOpenMaxProbes: 1,
+		SuccessThreshold:  1,
+		ShouldTrip:        shouldTripOllamaBreaker,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("init ollama circuit breaker: %w", err)
+	}
+
 	return &Service{
 		ollamaHost:      host,
 		model:           model,
 		defaultProvider: provider,
 		repoPath:        strings.TrimSpace(opts.RepoPath),
 		client:          client,
-		hmacKey:         key,
-		nowFunc:         time.Now,
-		tickets:         make(map[string]ticketRecord),
+		breaker:         breaker,
+		retryCfg: resilience.RetryConfig{
+			MaxAttempts: 3,
+			BaseDelay:   50 * time.Millisecond,
+			MaxDelay:    2 * time.Second,
+			Jitter:      resilience.JitterFull,
+		},
+		hmacKey: key,
+		nowFunc: time.Now,
+		tickets: make(map[string]ticketRecord),
 	}, nil
 }
 
@@ -205,6 +226,9 @@ func (s *Service) DefaultProvider() Provider { return s.defaultProvider }
 
 // Explain builds an <untrusted_artifact>-fenced prompt for req.NodeID and either
 // synthesizes an explanation via loopback Ollama or returns a zero-key MCP PrepareBundle.
+// When ProviderAuto is selected, Explain falls back to a zero-key MCP PrepareBundle only on
+// dial/reachability failures; if the Ollama circuit breaker is open, Explain fails closed
+// with resilience.ErrCircuitOpen without falling back to MCP.
 func (s *Service) Explain(ctx context.Context, req Request) (*Explanation, error) {
 	if s == nil {
 		return nil, fmt.Errorf("explainer service is nil")

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"io/fs"
 	"net"
 	"net/http"
@@ -391,9 +392,7 @@ func TestServerN8ConcurrentServeAndShutdown(t *testing.T) {
 	errs := make(chan error, workers)
 
 	for i := 0; i < workers; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			srv, err := NewServer(Config{Graph: sampleTestGraph()})
 			if err != nil {
 				errs <- err
@@ -428,7 +427,7 @@ func TestServerN8ConcurrentServeAndShutdown(t *testing.T) {
 			if err := <-serveDone; err != nil {
 				errs <- err
 			}
-		}()
+		})
 	}
 
 	wg.Wait()
@@ -1152,5 +1151,61 @@ func TestServerUIUnit03CallFlowDAGAndCanvasSwitcher(t *testing.T) {
 	}
 	if len(sl.Nodes) != 6 || len(sl.Edges) != 6 {
 		t.Fatalf("unexpected slice shape: nodes=%d edges=%d", len(sl.Nodes), len(sl.Edges))
+	}
+}
+
+type uiRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f uiRoundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+func TestExplainCircuitOpenStatusCode(t *testing.T) {
+	expSvc, err := explain.NewService(explain.Options{
+		Provider: explain.ProviderAuto,
+		HTTPClient: &http.Client{
+			Transport: uiRoundTripFunc(func(*http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusInternalServerError,
+					Header:     make(http.Header),
+					Body:       io.NopCloser(strings.NewReader("ollama error")),
+				}, nil
+			}),
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+
+	srv, err := NewServer(Config{
+		Graph:          sampleTestGraph(),
+		ExplainEnabled: true,
+		Explainer:      expSvc,
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	defer func() { _ = srv.Close() }()
+
+	// Trip the breaker (FailureThreshold=3).
+	for i := range 3 {
+		req := httptest.NewRequest(http.MethodGet, "http://"+srv.Addr()+"/api/explain?id=sink:exec:cmd", nil)
+		req.Host = srv.Addr()
+		req.Header.Set("X-Shadesmar-Token", srv.Token())
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadGateway {
+			t.Fatalf("trip call %d status = %d, want 502 (body=%s)", i, rec.Code, rec.Body.String())
+		}
+	}
+
+	// Next call hits open circuit -> must return HTTP 503 Service Unavailable.
+	req := httptest.NewRequest(http.MethodGet, "http://"+srv.Addr()+"/api/explain?id=sink:exec:cmd", nil)
+	req.Host = srv.Addr()
+	req.Header.Set("X-Shadesmar-Token", srv.Token())
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("open circuit status = %d, want 503 (body=%s)", rec.Code, rec.Body.String())
 	}
 }
