@@ -4,7 +4,7 @@ import "github.com/bonjoski/kit/buildinfo"
 
 // Version is the canonical semantic version of shadesmar.
 // Overridden at build time via -ldflags "-X github.com/bonjoski/shadesmar/pkg/version.Version=..."
-var Version = "0.3.1"
+var Version = "0.4.0"
 
 // Commit and Date are optionally overridden via -ldflags at release time.
 var (
