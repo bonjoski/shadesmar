@@ -25,6 +25,7 @@ import (
 	"github.com/bonjoski/shadesmar/pkg/explain"
 	"github.com/bonjoski/shadesmar/pkg/extract"
 	"github.com/bonjoski/shadesmar/pkg/graph"
+	"go.uber.org/goleak"
 )
 
 var (
@@ -37,6 +38,12 @@ func TestMain(m *testing.M) {
 	code := m.Run()
 	if sharedBinPath != "" {
 		_ = os.RemoveAll(filepath.Dir(sharedBinPath))
+	}
+	if code == 0 {
+		if err := goleak.Find(); err != nil {
+			fmt.Fprintf(os.Stderr, "goleak: Errors on successful test run: %v\n", err)
+			code = 1
+		}
 	}
 	os.Exit(code)
 }
